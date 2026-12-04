@@ -278,7 +278,7 @@ export default function CollectionsPage() {
       </section>
 
       <div className="grid gap-6 md:grid-cols-2">
-        <section aria-labelledby="collections-list-heading" className="flex flex-col gap-3">
+        <section aria-labelledby="collections-list-heading" className="flex min-w-0 flex-col gap-3">
           <h2 id="collections-list-heading" className="text-base font-medium">
             Your collections
           </h2>
@@ -365,7 +365,7 @@ export default function CollectionsPage() {
                             </p>
                           ) : null}
                         </button>
-                        <div className="flex items-center gap-2">
+                        <div className="flex shrink-0 items-center gap-2">
                           <button
                             type="button"
                             onClick={() => {
@@ -408,9 +408,10 @@ export default function CollectionsPage() {
 
         <section
           aria-labelledby="collection-members-heading"
-          className="flex flex-col gap-3 rounded-xl border border-zinc-200 p-5 dark:border-zinc-800"
+          data-testid="collection-members-card"
+          className="flex min-w-0 flex-col gap-3 rounded-xl border border-zinc-200 p-5 dark:border-zinc-800"
         >
-          <h2 id="collection-members-heading" className="text-base font-medium">
+          <h2 id="collection-members-heading" className="break-words text-base font-medium">
             {selectedCollection
               ? `Documents in "${selectedCollection.name}"`
               : "Collection documents"}
@@ -422,8 +423,8 @@ export default function CollectionsPage() {
             </p>
           ) : (
             <>
-              <form onSubmit={handleAddDocument} className="flex flex-wrap items-end gap-2">
-                <div className="flex flex-1 flex-col gap-1">
+              <form onSubmit={handleAddDocument} className="flex min-w-0 flex-wrap items-end gap-2">
+                <div className="flex min-w-0 flex-1 flex-col gap-1">
                   <label htmlFor="add-doc-select" className="text-xs font-medium">
                     Add document
                   </label>
@@ -431,7 +432,7 @@ export default function CollectionsPage() {
                     id="add-doc-select"
                     value={docToAdd}
                     onChange={(e) => setDocToAdd(e.target.value)}
-                    className="rounded-md border border-zinc-300 bg-transparent px-2.5 py-1.5 text-sm dark:border-zinc-700"
+                    className="w-full min-w-0 max-w-full truncate rounded-md border border-zinc-300 bg-transparent px-2.5 py-1.5 text-sm dark:border-zinc-700"
                   >
                     <option value="">Choose a document…</option>
                     {availableDocs.map((d) => (
@@ -444,7 +445,7 @@ export default function CollectionsPage() {
                 <button
                   type="submit"
                   disabled={busy || !docToAdd}
-                  className="rounded-md bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+                  className="shrink-0 rounded-md bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
                 >
                   Add
                 </button>
@@ -463,9 +464,9 @@ export default function CollectionsPage() {
                       key={doc.id}
                       className="flex items-center justify-between gap-2 py-2.5 text-sm"
                     >
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <p className="truncate font-medium">{doc.title}</p>
-                        <p className="text-xs text-zinc-500">
+                        <p className="truncate text-xs text-zinc-500">
                           {doc.original_filename} · {formatBytes(doc.size_bytes)}
                         </p>
                       </div>
@@ -473,7 +474,7 @@ export default function CollectionsPage() {
                         type="button"
                         disabled={busy}
                         onClick={() => void handleRemoveDocument(doc.id)}
-                        className="rounded-md border border-zinc-300 px-2.5 py-1 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        className="shrink-0 rounded-md border border-zinc-300 px-2.5 py-1 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
                       >
                         Remove
                       </button>

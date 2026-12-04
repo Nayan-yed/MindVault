@@ -68,8 +68,11 @@ export function ProtectedShell({ children }: { children: ReactNode }) {
               </Link>
             </nav>
           </div>
-          <div className="flex items-center gap-3 text-sm">
-            <span className="text-zinc-600 dark:text-zinc-400" data-testid="current-user-email">
+          <div className="flex min-w-0 items-center gap-3 text-sm">
+            <span
+              className="max-w-[220px] truncate text-zinc-600 dark:text-zinc-400 sm:max-w-xs"
+              data-testid="current-user-email"
+            >
               {user.display_name ? `${user.display_name} (${user.email})` : user.email}
             </span>
             <button
@@ -83,7 +86,7 @@ export function ProtectedShell({ children }: { children: ReactNode }) {
                   setLoggingOut(false);
                 }
               }}
-              className="rounded-md border border-zinc-300 px-3 py-1.5 text-sm font-medium hover:bg-zinc-100 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 dark:border-zinc-700 dark:hover:bg-zinc-800"
+              className="shrink-0 rounded-md border border-zinc-300 px-3 py-1.5 text-sm font-medium hover:bg-zinc-100 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 dark:border-zinc-700 dark:hover:bg-zinc-800"
             >
               {loggingOut ? "Logging out…" : "Log out"}
             </button>

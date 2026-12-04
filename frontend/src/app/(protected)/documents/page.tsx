@@ -228,7 +228,7 @@ export default function DocumentsPage() {
         </p>
 
         <form onSubmit={handleUpload} className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
-          <div className="flex flex-1 flex-col gap-1">
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
             <label htmlFor="doc-file" className="text-sm font-medium">
               File
             </label>
@@ -242,11 +242,11 @@ export default function DocumentsPage() {
                 setSelectedFile(file);
                 setError(null);
               }}
-              className="rounded-md border border-zinc-300 px-3 py-1.5 text-sm file:mr-3 file:rounded file:border-0 file:bg-zinc-200 file:px-2.5 file:py-1 file:text-xs file:font-medium dark:border-zinc-700 dark:file:bg-zinc-800"
+              className="w-full min-w-0 rounded-md border border-zinc-300 px-3 py-1.5 text-sm file:mr-3 file:rounded file:border-0 file:bg-zinc-200 file:px-2.5 file:py-1 file:text-xs file:font-medium dark:border-zinc-700 dark:file:bg-zinc-800"
             />
           </div>
 
-          <div className="flex flex-1 flex-col gap-1">
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
             <label htmlFor="doc-title" className="text-sm font-medium">
               Title (optional)
             </label>
@@ -335,7 +335,7 @@ export default function DocumentsPage() {
                     ) : (
                       <>
                         <p className="truncate font-medium">{doc.title}</p>
-                        <p className="mt-0.5 text-xs text-zinc-500">
+                        <p className="mt-0.5 truncate text-xs text-zinc-500">
                           {doc.original_filename} · {formatBytes(doc.size_bytes)} ·{" "}
                           <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] dark:bg-zinc-800">
                             {doc.status}
@@ -346,7 +346,7 @@ export default function DocumentsPage() {
                   </div>
 
                   {!isEditing ? (
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
                       <button
                         type="button"
                         disabled={isBusy}
