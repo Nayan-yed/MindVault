@@ -6,6 +6,7 @@ malformed value fails fast instead of on the first request that needs it.
 """
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, PostgresDsn, SecretStr, field_validator
@@ -65,6 +66,12 @@ class Settings(BaseSettings):
     register_rate_limit_ip_attempts: int = Field(default=20, ge=1)
     rate_limit_window_seconds: int = Field(default=60, ge=1)
     rate_limit_max_keys: int = Field(default=10_000, ge=100)
+
+    # --- File storage & upload limits ---
+    upload_dir: Path = Path("./uploads")
+    max_upload_bytes: int = Field(default=25 * 1024 * 1024, ge=1)
+    # Headroom for multipart boundaries/headers in the ASGI body-size limiter.
+    multipart_overhead_bytes: int = Field(default=1 * 1024 * 1024, ge=1024)
 
     @field_validator("jwt_secret")
     @classmethod
