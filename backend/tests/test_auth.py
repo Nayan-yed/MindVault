@@ -1,8 +1,10 @@
 """Authentication, authorization, concurrency, Origin, and rate-limit tests."""
 
 import asyncio
+import contextlib
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -21,10 +23,15 @@ from app.db.session import create_session_factory
 from app.main import create_app
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
+from app.services import auth_service
 from tests.conftest import TEST_ORIGIN, make_settings
 
 ORIGIN_HEADERS = {"Origin": TEST_ORIGIN}
 STRONG_PASSWORD = "Correct-Horse-Battery-Staple-2026!"
+
+
+def _cookie_header(name: str, value: str) -> dict[str, str]:
+    return {"Cookie": f"{name}={value}"}
 
 
 def _extract_set_cookies(response: httpx.Response) -> dict[str, str]:
@@ -36,7 +43,9 @@ def _extract_set_cookies(response: httpx.Response) -> dict[str, str]:
     return cookies
 
 
-def test_jwt_secret_is_required_and_min_32_chars() -> None:
+def test_jwt_secret_is_required_and_cookie_secure_defaults_true() -> None:
+    assert Settings.model_fields["cookie_secure"].default is True
+
     with pytest.raises(ValidationError):
         Settings.model_validate(
             {
@@ -45,6 +54,8 @@ def test_jwt_secret_is_required_and_min_32_chars() -> None:
         )
     with pytest.raises(ValidationError, match="32"):
         make_settings(jwt_secret="too-short")
+    with pytest.raises(ValidationError, match="32"):
+        make_settings(jwt_secret="")
 
 
 async def test_register_me_patch_logout_and_cookie_attributes(
@@ -138,8 +149,7 @@ async def test_register_me_patch_logout_and_cookie_attributes(
     # Replaying the logged-out refresh token fails with 401.
     after_logout = await client.post(
         "/api/v1/auth/refresh",
-        headers=ORIGIN_HEADERS,
-        cookies={REFRESH_COOKIE_NAME: old_refresh},
+        headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, old_refresh)},
     )
     assert after_logout.status_code == 401
 
@@ -195,16 +205,16 @@ async def test_login_wrong_password_unknown_email_timing_and_inactive_user(
     assert inactive_login.status_code == 401
     assert inactive_login.json()["error"]["message"] == wrong_pw.json()["error"]["message"]
 
+    client.cookies.clear()
     inactive_me = await client.get(
         "/api/v1/users/me",
-        cookies={ACCESS_COOKIE_NAME: access_cookie},
+        headers=_cookie_header(ACCESS_COOKIE_NAME, access_cookie),
     )
     assert inactive_me.status_code == 401
 
     inactive_refresh = await client.post(
         "/api/v1/auth/refresh",
-        headers=ORIGIN_HEADERS,
-        cookies={REFRESH_COOKIE_NAME: refresh_cookie},
+        headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, refresh_cookie)},
     )
     assert inactive_refresh.status_code == 401
 
@@ -221,6 +231,7 @@ async def test_jwt_rejects_expired_missing_claims_and_wrong_type(
     assert reg.status_code == 201
     user_id = uuid.UUID(reg.json()["id"])
     secret = settings.jwt_secret.get_secret_value()
+    client.cookies.clear()
 
     # Expired access token -> 401.
     expired = create_access_token(
@@ -229,7 +240,7 @@ async def test_jwt_rejects_expired_missing_claims_and_wrong_type(
         now=datetime.now(UTC) - timedelta(minutes=20),
     )
     assert (
-        await client.get("/api/v1/users/me", cookies={ACCESS_COOKIE_NAME: expired})
+        await client.get("/api/v1/users/me", headers=_cookie_header(ACCESS_COOKIE_NAME, expired))
     ).status_code == 401
 
     # Missing `iat` claim -> 401.
@@ -244,7 +255,7 @@ async def test_jwt_rejects_expired_missing_claims_and_wrong_type(
         algorithm="HS256",
     )
     assert (
-        await client.get("/api/v1/users/me", cookies={ACCESS_COOKIE_NAME: no_iat})
+        await client.get("/api/v1/users/me", headers=_cookie_header(ACCESS_COOKIE_NAME, no_iat))
     ).status_code == 401
 
     # Wrong `iss` claim -> 401.
@@ -260,7 +271,7 @@ async def test_jwt_rejects_expired_missing_claims_and_wrong_type(
         algorithm="HS256",
     )
     assert (
-        await client.get("/api/v1/users/me", cookies={ACCESS_COOKIE_NAME: wrong_iss})
+        await client.get("/api/v1/users/me", headers=_cookie_header(ACCESS_COOKIE_NAME, wrong_iss))
     ).status_code == 401
 
     # Wrong `type` claim -> 401.
@@ -276,7 +287,7 @@ async def test_jwt_rejects_expired_missing_claims_and_wrong_type(
         algorithm="HS256",
     )
     assert (
-        await client.get("/api/v1/users/me", cookies={ACCESS_COOKIE_NAME: wrong_type})
+        await client.get("/api/v1/users/me", headers=_cookie_header(ACCESS_COOKIE_NAME, wrong_type))
     ).status_code == 401
 
 
@@ -291,22 +302,22 @@ async def test_refresh_rotation_and_reuse_commits_family_revocation(
     )
     assert reg.status_code == 201
     token_1 = reg.cookies[REFRESH_COOKIE_NAME]
+    client.cookies.clear()
 
     # Rotate T1 -> T2.
     rot = await client.post(
         "/api/v1/auth/refresh",
-        headers=ORIGIN_HEADERS,
-        cookies={REFRESH_COOKIE_NAME: token_1},
+        headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, token_1)},
     )
     assert rot.status_code == 200
     token_2 = rot.cookies[REFRESH_COOKIE_NAME]
     assert token_2 != token_1
+    client.cookies.clear()
 
     # Reuse T1 -> must return 401 AND commit revocation of the entire family (including T2).
     reused = await client.post(
         "/api/v1/auth/refresh",
-        headers=ORIGIN_HEADERS,
-        cookies={REFRESH_COOKIE_NAME: token_1},
+        headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, token_1)},
     )
     assert reused.status_code == 401
     assert reused.json()["error"]["code"] == "token_reused"
@@ -319,10 +330,10 @@ async def test_refresh_rotation_and_reuse_commits_family_revocation(
         assert all(row.revoked_at is not None for row in rows)
 
     # T2 must now also be rejected.
+    client.cookies.clear()
     t2_after = await client.post(
         "/api/v1/auth/refresh",
-        headers=ORIGIN_HEADERS,
-        cookies={REFRESH_COOKIE_NAME: token_2},
+        headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, token_2)},
     )
     assert t2_after.status_code == 401
 
@@ -349,17 +360,16 @@ async def test_concurrent_same_token_refresh_revokes_winner(
             )
             assert reg.status_code == 201
             token_1 = reg.cookies[REFRESH_COOKIE_NAME]
+            c1.cookies.clear()
 
             r1, r2 = await asyncio.gather(
                 c1.post(
                     "/api/v1/auth/refresh",
-                    headers=ORIGIN_HEADERS,
-                    cookies={REFRESH_COOKIE_NAME: token_1},
+                    headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, token_1)},
                 ),
                 c2.post(
                     "/api/v1/auth/refresh",
-                    headers=ORIGIN_HEADERS,
-                    cookies={REFRESH_COOKIE_NAME: token_1},
+                    headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, token_1)},
                 ),
             )
 
@@ -377,10 +387,10 @@ async def test_concurrent_same_token_refresh_revokes_winner(
                 assert all(row.revoked_at is not None for row in rows)
 
             # Attempting to use the winner's new token must fail with 401.
+            c1.cookies.clear()
             retry_winner = await c1.post(
                 "/api/v1/auth/refresh",
-                headers=ORIGIN_HEADERS,
-                cookies={REFRESH_COOKIE_NAME: winner_token},
+                headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, winner_token)},
             )
             assert retry_winner.status_code == 401
 
@@ -391,8 +401,12 @@ async def test_concurrent_old_token_replay_vs_current_token_refresh(
     clean_db: None,
 ) -> None:
     """Replay old rotated token T1 concurrently while refreshing current token T2
-    over separate real DB connections. Because both lock the User row FOR UPDATE,
-    NO token in the family may survive unrevoked regardless of lock order.
+    over separate real DB connections.
+
+    A small delay inside ``_issue_session`` widens the window between T2's check
+    and T3's INSERT so that without the User-row ``FOR UPDATE`` lock, T1's family
+    revocation finishes before T3 is inserted and T3 survives unrevoked. With the
+    User-row lock, PostgreSQL serializes both requests and ZERO tokens survive.
     """
     app = create_app(settings)
     async with app.router.lifespan_context(app):
@@ -408,46 +422,68 @@ async def test_concurrent_old_token_replay_vs_current_token_refresh(
             )
             assert reg.status_code == 201
             token_1 = reg.cookies[REFRESH_COOKIE_NAME]
+            c1.cookies.clear()
 
             rot = await c1.post(
                 "/api/v1/auth/refresh",
-                headers=ORIGIN_HEADERS,
-                cookies={REFRESH_COOKIE_NAME: token_1},
+                headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, token_1)},
             )
             assert rot.status_code == 200
             token_2 = rot.cookies[REFRESH_COOKIE_NAME]
+            c1.cookies.clear()
 
-            # Concurrent: c1 replays old T1, c2 refreshes current T2.
-            replay_resp, current_resp = await asyncio.gather(
-                c1.post(
-                    "/api/v1/auth/refresh",
-                    headers=ORIGIN_HEADERS,
-                    cookies={REFRESH_COOKIE_NAME: token_1},
-                ),
-                c2.post(
-                    "/api/v1/auth/refresh",
-                    headers=ORIGIN_HEADERS,
-                    cookies={REFRESH_COOKIE_NAME: token_2},
-                ),
-            )
+            real_issue = auth_service._issue_session
+            entered_issue = asyncio.Event()
+            replay_finished = asyncio.Event()
+
+            async def delayed_issue(*args: Any, **kwargs: Any) -> Any:
+                entered_issue.set()
+                # Wait up to 300ms for the concurrent replay to finish. Without the
+                # User-row FOR UPDATE lock, the replay completes and commits family
+                # revocation during this wait, and then this INSERT creates a
+                # surviving unrevoked token. With the User-row lock, Postgres blocks
+                # the replay until this transaction commits, so the wait times out
+                # cleanly and the replay then revokes the newly inserted token too.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(replay_finished.wait(), timeout=0.3)
+                return await real_issue(*args, **kwargs)
+
+            async def replay_t1_after_t2_starts() -> httpx.Response:
+                await entered_issue.wait()
+                try:
+                    return await c1.post(
+                        "/api/v1/auth/refresh",
+                        headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, token_1)},
+                    )
+                finally:
+                    replay_finished.set()
+
+            with patch.object(auth_service, "_issue_session", side_effect=delayed_issue):
+                current_resp, replay_resp = await asyncio.gather(
+                    c2.post(
+                        "/api/v1/auth/refresh",
+                        headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, token_2)},
+                    ),
+                    replay_t1_after_t2_starts(),
+                )
 
             assert replay_resp.status_code == 401
             assert current_resp.status_code in (200, 401)
 
-            # Regardless of who won the User lock first, ZERO active tokens may survive.
+            # ZERO active tokens may survive in the family.
             session_factory = create_session_factory(db_engine)
             async with session_factory() as session:
                 rows = (await session.execute(select(RefreshToken))).scalars().all()
                 assert all(row.revoked_at is not None for row in rows)
 
-            # If current_resp happened to commit T3 before replay_resp revoked the family,
+            # If current_resp returned 200 with T3 before replay_resp revoked the family,
             # T3 must still be rejected now.
             if current_resp.status_code == 200:
                 token_3 = current_resp.cookies[REFRESH_COOKIE_NAME]
+                c2.cookies.clear()
                 t3_check = await c2.post(
                     "/api/v1/auth/refresh",
-                    headers=ORIGIN_HEADERS,
-                    cookies={REFRESH_COOKIE_NAME: token_3},
+                    headers={**ORIGIN_HEADERS, **_cookie_header(REFRESH_COOKIE_NAME, token_3)},
                 )
                 assert t3_check.status_code == 401
 
