@@ -35,6 +35,8 @@ out/
 *.tsbuildinfo
 next-env.d.ts
 npm-debug.log*
+playwright-report/
+test-results/
 
 # --- Editors / OS ---
 .vscode/
