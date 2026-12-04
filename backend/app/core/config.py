@@ -8,7 +8,7 @@ malformed value fails fast instead of on the first request that needs it.
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, PostgresDsn
+from pydantic import Field, PostgresDsn, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,8 +35,46 @@ class Settings(BaseSettings):
     # Upper bound for the readiness probe's database round trip.
     db_ready_timeout_seconds: float = Field(default=2.0, gt=0)
 
+    # --- Authentication ---
+    # Required with NO default: startup fails immediately if unset or weak.
+    jwt_secret: SecretStr
+    jwt_algorithm: Literal["HS256"] = "HS256"
+    jwt_issuer: str = "mindvault"
+    access_token_ttl_minutes: int = Field(default=15, ge=1)
+    refresh_token_ttl_days: int = Field(default=14, ge=1)
+
+    # Set false only for local HTTP development; defaults to true for safety.
+    cookie_secure: bool = True
+
+    # Allowed browser origins for state-changing requests (CSRF defense).
+    allowed_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:3000", "http://127.0.0.1:3000"]
+    )
+
+    # Empty by default: never trust X-Forwarded-For unless the immediate peer is
+    # explicitly listed here. Behind the Next.js proxy with an empty list, all
+    # web traffic shares the proxy container's IP.
+    trusted_proxy_cidrs: list[str] = Field(default_factory=list)
+
+    # In-memory rate limits (assumes a single API process; moves to Redis later).
+    # Because web users behind the Next.js proxy share the proxy IP when
+    # trusted_proxy_cidrs is empty, the IP-only limit is set much higher than
+    # the (IP, email) limit.
+    login_rate_limit_email_attempts: int = Field(default=5, ge=1)
+    login_rate_limit_ip_attempts: int = Field(default=60, ge=1)
+    register_rate_limit_ip_attempts: int = Field(default=20, ge=1)
+    rate_limit_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_max_keys: int = Field(default=10_000, ge=100)
+
+    @field_validator("jwt_secret")
+    @classmethod
+    def _validate_jwt_secret_length(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value()) < 32:
+            raise ValueError("MINDVAULT_JWT_SECRET must be at least 32 characters long")
+        return value
+
 
 @lru_cache
 def get_settings() -> Settings:
     """Return the process-wide settings (cached after the first call)."""
-    return Settings()  # required values (e.g. database_url) come from the environment
+    return Settings()  # required values (database_url, jwt_secret) come from the environment

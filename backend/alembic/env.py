@@ -6,6 +6,7 @@ uses ``Base.metadata`` with all ORM models imported as the autogenerate target.
 """
 
 import asyncio
+import os
 import sys
 from logging.config import fileConfig
 
@@ -29,6 +30,11 @@ def _get_database_url() -> str:
     configured = config.get_main_option("sqlalchemy.url")
     if configured:
         return configured
+    # Read MINDVAULT_DATABASE_URL directly so the one-shot migrate container
+    # does not need unrelated runtime secrets such as MINDVAULT_JWT_SECRET.
+    env_url = os.environ.get("MINDVAULT_DATABASE_URL")
+    if env_url:
+        return env_url
     return str(get_settings().database_url)
 
 
