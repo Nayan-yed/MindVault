@@ -49,6 +49,9 @@ services:
       MINDVAULT_JWT_SECRET: ${MINDVAULT_JWT_SECRET:?Set MINDVAULT_JWT_SECRET (>=32 chars) in .env}
       MINDVAULT_COOKIE_SECURE: ${MINDVAULT_COOKIE_SECURE:-false}
       MINDVAULT_ALLOWED_ORIGINS: ${MINDVAULT_ALLOWED_ORIGINS:-["http://localhost:3000","http://127.0.0.1:3000"]}
+      MINDVAULT_UPLOAD_DIR: /data/uploads
+    volumes:
+      - uploads:/data/uploads
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     depends_on:
@@ -91,3 +94,4 @@ services:
 
 volumes:
   pgdata:
+  uploads:

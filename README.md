@@ -109,11 +109,18 @@ npm run build
 - **Registration:** Returns `409 Conflict` for an existing email (trades email-existence privacy on sign-up for clear UX); login never reveals whether an email exists or is inactive, including through timing.
 - **Rate limiting:** Login and registration use an in-memory, bounded-key sliding-window limiter (assumes a **single API process**; moves to Redis in a later phase). `MINDVAULT_TRUSTED_PROXY_CIDRS` is kept empty by default so `X-Forwarded-For` is ignored. Behind the Next.js `/api/*` proxy, all browser traffic therefore shares the proxy container's IP: the IP-only login limit (`60/60s`) is set much higher than the `(IP, email)` limit (`5/60s`). Note that this makes the `(IP, email)` bucket effectively global per email behind the proxy, meaning someone can temporarily block logins for a known email until the window expires.
 
+## Documents, Storage & Proxy Limits (Milestone 1.4)
+
+- **Storage interface & volume:** File storage sits behind `FileStorage` (`LocalFileStorage` in Phase 1). Storage keys are server-generated (`{user_id}/{uuid4}{ext}`) with strict root-containment checks (`is_relative_to`) to prevent path traversal. In Docker Compose, the named `uploads` volume is mounted at `/data/uploads` and owned by the non-root `app` user so files survive container restarts.
+- **Upload size limits:** FastAPI rejects unauthenticated uploads (`401`) before parsing multipart bodies, and `BodySizeLimitMiddleware` rejects oversized bodies (`413`) before Starlette buffers them. Next.js `next.config.ts` sets `experimental.proxyClientMaxBodySize: "30mb"` (overriding the 10 MB default) so 25 MB uploads + multipart overhead pass through the `:3000` proxy while >25 MB payloads are rejected cleanly.
+- **Orphan-file note:** All normal failure paths (validation errors, duplicate SHA-256 `409`, non-duplicate DB errors, client disconnects, and task cancellation) clean up temporary and promoted files. However, an abrupt process crash (`SIGKILL`/OOM) between file promotion and DB commit (or between DB soft-delete and storage delete) can still leave an orphan blob on disk, to be reclaimed by a Phase 2 sweep job.
+- **Downloads:** Served as `Content-Disposition: attachment` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` so uploaded HTML cannot execute scripts on our origin.
+
 ## Phase 1 Progress
 
 - [x] **1.1 Scaffold:** project layout, typed config, JSON logging with request IDs, `/api/v1/health/live` & `/ready`, Dockerfiles, `docker-compose.yml`, Next.js `/api/*` proxy, `.env.example`
 - [x] **1.2 Schema:** users, refresh tokens, collections, documents, collection_documents, `pgvector` extension, `updated_at` triggers, composite owner FKs, `alembic check`
 - [x] **1.3 Auth:** register, login, refresh rotation (user-row lock + family revocation), logout, GET/PATCH `/users/me`, Argon2id, HS256 JWT, `HttpOnly` cookies, Origin check, rate limiting
-- [ ] **1.4 Documents & Collections:** upload/download/CRUD, SHA-256 deduplication, ownership isolation
+- [x] **1.4 Documents & Collections:** upload/list/read/rename/delete/download, storage interface, pre-buffering 25 MB limit, content validation, SHA-256 dedup (`409`), cursor pagination, collection CRUD & membership, cross-user `404` isolation
 - [ ] **1.5 Minimal UI:** register, login, documents, collections (with cross-tab single-flight refresh)
 - [ ] **1.6 CI & Docs:** GitHub Actions pipeline

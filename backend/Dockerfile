@@ -27,7 +27,9 @@ COPY app ./app
 FROM python:3.12-slim AS runtime
 
 RUN groupadd --system --gid 10001 app \
-    && useradd --system --uid 10001 --gid app --no-create-home app
+    && useradd --system --uid 10001 --gid app --no-create-home app \
+    && mkdir -p /data/uploads \
+    && chown app:app /data/uploads
 
 WORKDIR /app
 COPY --from=builder --chown=app:app /app /app
