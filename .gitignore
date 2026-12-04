@@ -1,0 +1,43 @@
+# --- Secrets / environment ---
+.env
+.env.*
+!.env.example
+
+# --- User uploads / local storage ---
+uploads/
+storage/
+backend/uploads/
+backend/storage/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.python-eggs/
+build/
+dist/
+
+# --- Python tool caches ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# --- Node / Next.js ---
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+npm-debug.log*
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
