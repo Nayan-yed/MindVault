@@ -1,0 +1,55 @@
+"""FastAPI application factory.
+
+``create_app()`` builds a fresh app from explicit settings. Tests can therefore
+create apps with different configuration (e.g. an unreachable database), and
+importing this module has no side effects such as opening DB connections.
+"""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app.api.v1.router import api_router
+from app.core.config import Settings, get_settings
+from app.core.errors import register_exception_handlers
+from app.core.logging import configure_logging
+from app.db.session import create_engine, create_session_factory
+from app.middleware.request_id import RequestIdMiddleware
+
+logger = logging.getLogger(__name__)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    configure_logging(settings.log_level, settings.log_format)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # The engine connects lazily, so startup succeeds even if Postgres is down;
+        # /ready reports that state instead of the process crash-looping.
+        engine = create_engine(settings)
+        app.state.engine = engine
+        app.state.session_factory = create_session_factory(engine)
+        logger.info("Application startup", extra={"environment": settings.environment})
+        try:
+            yield
+        finally:
+            await engine.dispose()
+            logger.info("Application shutdown")
+
+    app = FastAPI(
+        title=settings.app_name,
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url="/api/docs",
+        redoc_url=None,
+        openapi_url="/api/openapi.json",
+    )
+    app.state.settings = settings
+
+    register_exception_handlers(app)
+    app.add_middleware(RequestIdMiddleware)
+    app.include_router(api_router)
+    return app
