@@ -311,4 +311,90 @@ test.describe("MindVault AI Minimal UI", () => {
 
     await context.close();
   });
+
+  test("long document titles and filenames stay within cards at 1920px and 375px mobile", async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+    const page = await context.newPage();
+
+    await page.goto("/register");
+    await page.getByLabel("Email").fill(uniqueEmail("long-title"));
+    await page.getByLabel("Password").fill(PASSWORD);
+    await page.getByRole("button", { name: "Create account" }).click();
+    await expect(page).toHaveURL(/\/documents$/);
+
+    const longFilename =
+      "very_long_research_paper_on_distributed_vector_retrieval_and_knowledge_graphs_2026_final_v2.pdf";
+    const longTitle =
+      "Comprehensive Architectural Analysis of Distributed Hybrid Search, Knowledge Graphs, and Multi-Agent Retrieval Pipelines (2026 Edition)";
+
+    await page.locator("#doc-file").setInputFiles({
+      name: longFilename,
+      mimeType: "application/pdf",
+      buffer: Buffer.from("%PDF-1.7\n%Long title overflow regression test\n", "utf-8"),
+    });
+    await page.getByLabel("Title (optional)").fill(longTitle);
+    await page.getByRole("button", { name: "Upload" }).click();
+    await expect(page.getByText(longTitle, { exact: true })).toBeVisible();
+
+    // Verify no horizontal overflow on /documents at 1920px.
+    const docsOverflow1920 = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(docsOverflow1920).toBe(false);
+
+    // Go to /collections, create a collection, and check the "Add document" select stays inside the card.
+    await page.getByRole("link", { name: "Collections" }).click();
+    await expect(page).toHaveURL(/\/collections$/);
+    await page.getByLabel("Name", { exact: true }).fill("Long Titles Reading List");
+    await page.getByRole("button", { name: "Create" }).click();
+    await expect(page.getByText("Long Titles Reading List", { exact: true })).toBeVisible();
+
+    const card = page.getByTestId("collection-members-card");
+    const select = page.locator("#add-doc-select");
+    await expect(select).toBeVisible();
+
+    const cardBox1920 = await card.boundingBox();
+    const selectBox1920 = await select.boundingBox();
+    expect(cardBox1920).not.toBeNull();
+    expect(selectBox1920).not.toBeNull();
+    expect(selectBox1920!.x + selectBox1920!.width).toBeLessThanOrEqual(
+      cardBox1920!.x + cardBox1920!.width + 1,
+    );
+
+    const colsOverflow1920 = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(colsOverflow1920).toBe(false);
+    await saveShot(page, "05-collections-long-title-1920.png");
+
+    // Add the long-titled document to the collection and verify member item also stays inside.
+    await select.selectOption({ index: 1 });
+    await page.getByRole("button", { name: "Add", exact: true }).click();
+    await expect(page.getByText("Added document to collection.")).toBeVisible();
+
+    // Check narrow mobile viewport (375x812) on both /collections and /documents.
+    await page.setViewportSize({ width: 375, height: 812 });
+    await expect(card).toBeVisible();
+    const colsOverflowMobile = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(colsOverflowMobile).toBe(false);
+    await saveShot(page, "06-collections-long-title-mobile.png");
+
+    await page.getByRole("link", { name: "Documents" }).click();
+    await expect(page).toHaveURL(/\/documents$/);
+    await expect(
+      page
+        .locator("section[aria-labelledby='documents-list-heading']")
+        .getByText(longTitle, { exact: true }),
+    ).toBeVisible();
+    const docsOverflowMobile = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(docsOverflowMobile).toBe(false);
+
+    await context.close();
+  });
 });
