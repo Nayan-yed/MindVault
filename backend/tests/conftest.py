@@ -28,6 +28,8 @@ from app.main import create_app
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_TEST_DATABASE_URL = "postgresql+psycopg://mindvault:mindvault@localhost:5433/mindvault_test"
+TEST_JWT_SECRET = "test-only-jwt-secret-value-at-least-32-characters-long"
+TEST_ORIGIN = "http://localhost:3000"
 
 
 def pytest_asyncio_loop_factories(
@@ -102,6 +104,9 @@ def make_settings(**overrides: object) -> Settings:
         "environment": "test",
         "log_format": "console",
         "database_url": resolve_test_database_url(),
+        "jwt_secret": TEST_JWT_SECRET,
+        "cookie_secure": False,
+        "allowed_origins": [TEST_ORIGIN],
     }
     values.update(overrides)
     # model_validate builds Settings from exactly these values (no .env, no other
@@ -163,7 +168,29 @@ async def _client_for(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.fixture
-async def client(settings: Settings) -> AsyncIterator[httpx.AsyncClient]:
+async def clean_db(
+    db_engine: AsyncEngine,
+    test_database_url: str,
+) -> AsyncIterator[None]:
+    """Truncate all app tables after a test (refuses non-``_test`` DBs)."""
+    assert_test_database(test_database_url)
+    try:
+        yield
+    finally:
+        async with db_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "TRUNCATE TABLE collection_documents, documents, collections, "
+                    "refresh_tokens, users RESTART IDENTITY CASCADE"
+                )
+            )
+
+
+@pytest.fixture
+async def client(
+    settings: Settings,
+    clean_db: None,
+) -> AsyncIterator[httpx.AsyncClient]:
     async for c in _client_for(create_app(settings)):
         yield c
 
