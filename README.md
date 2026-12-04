@@ -63,7 +63,7 @@ An AI "second brain": upload documents and notes, search them, ask questions wit
 
 Requires Python 3.12 (`uv`) and PostgreSQL running (e.g. `docker compose up -d postgres`).
 
-When running `pytest` or `alembic` from the host, point `MINDVAULT_DATABASE_URL` at the host-published Postgres port (`5433` by default in `.env.example`) and matching credentials from `.env`:
+When running `pytest` or `alembic` from the host, point `MINDVAULT_DATABASE_URL` at the host-published Postgres port (`5433` by default in `.env.example`) and matching credentials from `.env`. `pytest` automatically targets a separate `*_test` database (`mindvault_test`, or `MINDVAULT_TEST_DATABASE_URL`) and refuses destructive operations on any database whose name does not end in `_test`:
 
 - **PowerShell:**
   ```powershell
@@ -73,6 +73,7 @@ When running `pytest` or `alembic` from the host, point `MINDVAULT_DATABASE_URL`
   uv run ruff check .
   uv run ruff format --check .
   uv run mypy
+  uv run alembic check
   uv run pytest -v
   ```
 - **Bash / zsh:**
@@ -83,6 +84,7 @@ When running `pytest` or `alembic` from the host, point `MINDVAULT_DATABASE_URL`
   uv run ruff check .
   uv run ruff format --check .
   uv run mypy
+  uv run alembic check
   uv run pytest -v
   ```
 
@@ -101,7 +103,7 @@ npm run build
 ## Phase 1 Progress
 
 - [x] **1.1 Scaffold:** project layout, typed config, JSON logging with request IDs, `/api/v1/health/live` & `/ready`, Dockerfiles, `docker-compose.yml`, Next.js `/api/*` proxy, `.env.example`
-- [ ] **1.2 Schema:** users, refresh tokens, collections, documents, `pgvector` extension migration
+- [x] **1.2 Schema:** users, refresh tokens, collections, documents, collection_documents, `pgvector` extension, `updated_at` triggers, composite owner FKs, `alembic check`
 - [ ] **1.3 Auth:** Argon2id, JWT + rotating refresh cookies, Origin check, token reuse detection, login rate limiting
 - [ ] **1.4 Documents & Collections:** upload/download/CRUD, SHA-256 deduplication, ownership isolation
 - [ ] **1.5 Minimal UI:** register, login, documents, collections
