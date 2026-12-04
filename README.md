@@ -100,11 +100,19 @@ npm run typecheck
 npm run build
 ```
 
+## Auth & Security Notes (Milestone 1.3)
+
+- **Cookies & CSRF:** Access (`mv_access`, 15 min, `Path=/api`) and refresh (`mv_refresh`, 14 days, `Path=/api/v1/auth`) tokens are stored in `HttpOnly; SameSite=Lax` cookies (`Secure` configurable via `MINDVAULT_COOKIE_SECURE`). All state-changing `/api/*` requests (`POST`, `PUT`, `PATCH`, `DELETE`) require a valid `Origin` header matching `MINDVAULT_ALLOWED_ORIGINS` (falling back to `Referer` origin only when `Origin` is absent).
+- **Refresh rotation & concurrency:** Both `/api/v1/auth/refresh` and `/api/v1/auth/logout` lock the token owner's `users` row `FOR UPDATE` before re-reading the token under the lock. Reusing any rotated token revokes the entire token family and commits before returning `401`. Because reuse detection is strict, the Milestone 1.5 frontend must ensure only one refresh runs at a time, including across browser tabs.
+- **Logout & access token lifetime:** Logout revokes the refresh family and clears cookies. Because access tokens are stateless JWTs, an already-copied access token stays valid until its 15-minute `exp` unless the user is deactivated (`is_active = false`), which is rejected immediately on every request.
+- **Registration:** Returns `409 Conflict` for an existing email (trades email-existence privacy on sign-up for clear UX); login never reveals whether an email exists or is inactive, including through timing.
+- **Rate limiting:** Login and registration use an in-memory, bounded-key sliding-window limiter (assumes a **single API process**; moves to Redis in a later phase). `MINDVAULT_TRUSTED_PROXY_CIDRS` is kept empty by default so `X-Forwarded-For` is ignored. Behind the Next.js `/api/*` proxy, all browser traffic therefore shares the proxy container's IP: the IP-only login limit (`60/60s`) is set much higher than the `(IP, email)` limit (`5/60s`). Note that this makes the `(IP, email)` bucket effectively global per email behind the proxy, meaning someone can temporarily block logins for a known email until the window expires.
+
 ## Phase 1 Progress
 
 - [x] **1.1 Scaffold:** project layout, typed config, JSON logging with request IDs, `/api/v1/health/live` & `/ready`, Dockerfiles, `docker-compose.yml`, Next.js `/api/*` proxy, `.env.example`
 - [x] **1.2 Schema:** users, refresh tokens, collections, documents, collection_documents, `pgvector` extension, `updated_at` triggers, composite owner FKs, `alembic check`
-- [ ] **1.3 Auth:** Argon2id, JWT + rotating refresh cookies, Origin check, token reuse detection, login rate limiting
+- [x] **1.3 Auth:** register, login, refresh rotation (user-row lock + family revocation), logout, GET/PATCH `/users/me`, Argon2id, HS256 JWT, `HttpOnly` cookies, Origin check, rate limiting
 - [ ] **1.4 Documents & Collections:** upload/download/CRUD, SHA-256 deduplication, ownership isolation
-- [ ] **1.5 Minimal UI:** register, login, documents, collections
+- [ ] **1.5 Minimal UI:** register, login, documents, collections (with cross-tab single-flight refresh)
 - [ ] **1.6 CI & Docs:** GitHub Actions pipeline
