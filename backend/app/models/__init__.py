@@ -1,0 +1,19 @@
+"""ORM models package.
+
+Importing this module registers every table on ``Base.metadata`` so Alembic
+autogenerate and ``alembic check`` see the complete schema.
+"""
+
+from app.models.collection import Collection
+from app.models.collection_document import CollectionDocument
+from app.models.document import Document
+from app.models.refresh_token import RefreshToken
+from app.models.user import User
+
+__all__ = [
+    "Collection",
+    "CollectionDocument",
+    "Document",
+    "RefreshToken",
+    "User",
+]
