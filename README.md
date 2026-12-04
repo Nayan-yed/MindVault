@@ -116,11 +116,19 @@ npm run build
 - **Orphan-file note:** All normal failure paths (validation errors, duplicate SHA-256 `409`, non-duplicate DB errors, client disconnects, and task cancellation) clean up temporary and promoted files. However, an abrupt process crash (`SIGKILL`/OOM) between file promotion and DB commit (or between DB soft-delete and storage delete) can still leave an orphan blob on disk, to be reclaimed by a Phase 2 sweep job.
 - **Downloads:** Served as `Content-Disposition: attachment` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` so uploaded HTML cannot execute scripts on our origin.
 
+## Minimal UI & Cross-Tab Auth (Milestone 1.5)
+
+- **Server caching (`cacheComponents: true`):** All routes (`/`, `/login`, `/register`, `/documents`, `/collections`) compile as static shells; all authenticated API calls run exclusively in Client Components (`credentials: "same-origin"`, `cache: "no-store"`), so no per-user data is cached or shared on the server.
+- **No tokens in JavaScript:** `mv_access` and `mv_refresh` remain `HttpOnly`. Cross-tab coordination uses only non-sensitive metadata (`userId` and timestamps) in `localStorage` (with an in-memory fallback if storage is blocked).
+- **Single-flight refresh & logout locking:** Both refresh and logout acquire the same Web Lock (`mindvault-auth-refresh`) and broadcast `login`/`logout` events via `BroadcastChannel`. Only `401` from `/auth/refresh` logs the user out; `5xx`, `429`, and network errors keep the session and display a retryable error banner. If the signed-in user changes in another tab, stale data is cleared and in-flight requests/uploads are never retried under the new user.
+- **Plain HTTP note:** Plain HTTP on a **non-localhost address** is unsupported — the Web Locks API requires a secure context (HTTPS or `localhost`/`127.0.0.1`), and production deployments must set `MINDVAULT_COOKIE_SECURE=true`. If Web Locks is unavailable, the client logs a one-time warning and falls back to an in-tab mutex.
+- **Browser E2E tests:** Run against a separate Compose project (`docker compose -p mindvault-e2e up --build -d`) via `cd frontend && npm run test:e2e`.
+
 ## Phase 1 Progress
 
 - [x] **1.1 Scaffold:** project layout, typed config, JSON logging with request IDs, `/api/v1/health/live` & `/ready`, Dockerfiles, `docker-compose.yml`, Next.js `/api/*` proxy, `.env.example`
 - [x] **1.2 Schema:** users, refresh tokens, collections, documents, collection_documents, `pgvector` extension, `updated_at` triggers, composite owner FKs, `alembic check`
 - [x] **1.3 Auth:** register, login, refresh rotation (user-row lock + family revocation), logout, GET/PATCH `/users/me`, Argon2id, HS256 JWT, `HttpOnly` cookies, Origin check, rate limiting
 - [x] **1.4 Documents & Collections:** upload/list/read/rename/delete/download, storage interface, pre-buffering 25 MB limit, content validation, SHA-256 dedup (`409`), cursor pagination, collection CRUD & membership, cross-user `404` isolation
-- [ ] **1.5 Minimal UI:** register, login, documents, collections (with cross-tab single-flight refresh)
+- [x] **1.5 Minimal UI:** register, login, logout, protected documents & collections pages, cross-tab Web Lock refresh/logout, user-switch guard, Playwright E2E suite
 - [ ] **1.6 CI & Docs:** GitHub Actions pipeline
