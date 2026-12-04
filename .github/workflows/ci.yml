@@ -1,0 +1,221 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend:
+    name: Backend (lint, typecheck, migrations, pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.5"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+
+      - name: Generate ephemeral test secrets
+        run: |
+          PG_PASS="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+          JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          DB_URL="postgresql+psycopg://mindvault:${PG_PASS}@127.0.0.1:5433/mindvault"
+          TEST_DB_URL="postgresql+psycopg://mindvault:${PG_PASS}@127.0.0.1:5433/mindvault_test"
+          echo "::add-mask::${PG_PASS}"
+          echo "::add-mask::${JWT_SECRET}"
+          echo "::add-mask::${DB_URL}"
+          echo "::add-mask::${TEST_DB_URL}"
+          {
+            echo "POSTGRES_PASSWORD=${PG_PASS}"
+            echo "MINDVAULT_JWT_SECRET=${JWT_SECRET}"
+            echo "MINDVAULT_DATABASE_URL=${DB_URL}"
+            echo "MINDVAULT_TEST_DATABASE_URL=${TEST_DB_URL}"
+          } >> "$GITHUB_ENV"
+
+      - name: Start PostgreSQL (pgvector:pg17) with generated password
+        run: |
+          docker run -d \
+            --name mindvault-ci-pg \
+            -e POSTGRES_USER=mindvault \
+            -e POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+            -e POSTGRES_DB=mindvault \
+            -p 127.0.0.1:5433:5432 \
+            pgvector/pgvector:pg17
+
+          for i in $(seq 1 30); do
+            if docker exec mindvault-ci-pg pg_isready -U mindvault -d mindvault >/dev/null 2>&1; then
+              echo "PostgreSQL is ready."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PostgreSQL failed to become ready in time."
+          exit 1
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --frozen
+
+      - name: Ruff format & lint
+        working-directory: backend
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
+
+      - name: Mypy strict type check
+        working-directory: backend
+        run: uv run mypy
+
+      - name: Alembic upgrade head & check
+        working-directory: backend
+        run: |
+          uv run alembic upgrade head
+          uv run alembic check
+
+      - name: Run pytest against real PostgreSQL
+        working-directory: backend
+        run: uv run pytest -v
+
+      - name: Stop PostgreSQL container
+        if: always()
+        run: docker rm -f mindvault-ci-pg || true
+
+  frontend:
+    name: Frontend (ESLint, TypeScript, Next.js build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: ESLint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: TypeScript type check
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: Production build
+        working-directory: frontend
+        run: npm run build
+
+  e2e:
+    name: E2E (Docker Compose + Playwright)
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Generate ephemeral Compose secrets
+        run: |
+          PG_PASS="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+          JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::${PG_PASS}"
+          echo "::add-mask::${JWT_SECRET}"
+          cat > .env <<EOF
+          POSTGRES_USER=mindvault
+          POSTGRES_PASSWORD=${PG_PASS}
+          POSTGRES_DB=mindvault
+          POSTGRES_PORT=5433
+          API_PORT=8000
+          WEB_PORT=3000
+          MINDVAULT_ENVIRONMENT=development
+          MINDVAULT_LOG_LEVEL=INFO
+          MINDVAULT_LOG_FORMAT=json
+          MINDVAULT_JWT_SECRET=${JWT_SECRET}
+          MINDVAULT_COOKIE_SECURE=false
+          MINDVAULT_ALLOWED_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000"]
+          EOF
+
+      - name: Build and start Compose stack
+        run: |
+          docker compose -p mindvault-ci up --build -d
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/v1/health/ready >/dev/null 2>&1; then
+              echo "Stack is ready through :3000 proxy."
+              docker compose -p mindvault-ci ps -a
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Stack failed to become ready."
+          docker compose -p mindvault-ci ps -a
+          exit 1
+
+      - name: Install Playwright & Chromium
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E suite
+        working-directory: frontend
+        env:
+          E2E_BASE_URL: http://127.0.0.1:3000
+        run: npm run test:e2e
+
+      - name: Collect sanitized logs on failure
+        if: failure()
+        run: |
+          mkdir -p ci-failure-logs
+          docker compose -p mindvault-ci ps -a > ci-failure-logs/compose-ps.txt || true
+          docker compose -p mindvault-ci logs --no-color > ci-failure-logs/compose-logs.txt || true
+          # Never leave .env around before artifact upload.
+          rm -f .env
+
+      - name: Upload failure logs and Playwright report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-failure-artifacts
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ci-failure-logs/
+            frontend/playwright-report/
+            frontend/test-results/
+
+      - name: Tear down Compose stack and remove .env
+        if: always()
+        run: |
+          rm -f .env
+          docker compose -p mindvault-ci down -v || true
