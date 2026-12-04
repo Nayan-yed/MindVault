@@ -125,8 +125,8 @@ def test_database_url() -> str:
 
 
 @pytest.fixture
-def settings(test_database_url: str) -> Settings:
-    return make_settings(database_url=test_database_url)
+def settings(test_database_url: str, tmp_path: Path) -> Settings:
+    return make_settings(database_url=test_database_url, upload_dir=tmp_path / "uploads")
 
 
 @pytest.fixture
