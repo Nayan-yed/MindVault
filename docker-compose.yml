@@ -1,0 +1,80 @@
+# MindVault AI - local development stack.
+#   docker compose up --build
+# Start order is enforced: postgres (healthy) -> migrate (exits 0) -> api (healthy) -> web
+name: mindvault
+
+x-database-url: &database-url "postgresql+psycopg://${POSTGRES_USER:-mindvault}:${POSTGRES_PASSWORD:-mindvault}@postgres:5432/${POSTGRES_DB:-mindvault}"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mindvault}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mindvault}
+      POSTGRES_DB: ${POSTGRES_DB:-mindvault}
+    ports:
+      # Bound to localhost only: reachable by local tests/tools, not by the network.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # One-shot job: apply Alembic migrations, then exit. The api waits for it.
+  migrate:
+    image: mindvault-api:local
+    build:
+      context: ./backend
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      MINDVAULT_DATABASE_URL: *database-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    image: mindvault-api:local
+    build:
+      context: ./backend
+    environment:
+      MINDVAULT_DATABASE_URL: *database-url
+      MINDVAULT_ENVIRONMENT: ${MINDVAULT_ENVIRONMENT:-development}
+      MINDVAULT_LOG_LEVEL: ${MINDVAULT_LOG_LEVEL:-INFO}
+      MINDVAULT_LOG_FORMAT: json
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        # Baked into the Next.js build: rewrites are compiled at build time.
+        API_INTERNAL_URL: http://api:8000
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
