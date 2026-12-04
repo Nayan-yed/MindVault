@@ -15,7 +15,9 @@ from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
+from app.core.rate_limit import InMemoryRateLimiter
 from app.db.session import create_engine, create_session_factory
+from app.middleware.origin_check import OriginCheckMiddleware
 from app.middleware.request_id import RequestIdMiddleware
 
 logger = logging.getLogger(__name__)
@@ -48,8 +50,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
     )
     app.state.settings = settings
+    app.state.rate_limiter = InMemoryRateLimiter(max_keys=settings.rate_limit_max_keys)
 
     register_exception_handlers(app)
+    # Middleware order: last added is outermost. RequestIdMiddleware wraps
+    # OriginCheckMiddleware so even 403 origin rejections carry X-Request-ID.
+    app.add_middleware(OriginCheckMiddleware, allowed_origins=settings.allowed_origins)
     app.add_middleware(RequestIdMiddleware)
     app.include_router(api_router)
     return app
