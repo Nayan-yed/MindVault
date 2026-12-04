@@ -1,23 +1,33 @@
 """Shared test fixtures.
 
-Tests run against a REAL PostgreSQL (no SQLite, no mocks), because later phases
-depend on Postgres-only features (pgvector, JSONB, full-text search). The URL comes
-from ``MINDVAULT_DATABASE_URL`` - locally that is the docker compose database,
-in CI a postgres service container.
+Tests run against a REAL PostgreSQL test database whose name MUST end in
+``_test`` (never against the development ``mindvault`` database). The URL comes
+from ``MINDVAULT_TEST_DATABASE_URL``, or is derived from ``MINDVAULT_DATABASE_URL``
+by appending ``_test`` to the database name.
 """
 
 import asyncio
 import os
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Callable, Mapping
+from pathlib import Path
 
 import httpx
+import psycopg
 import pytest
 from fastapi import FastAPI
+from psycopg import sql
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
+from app.db.session import create_engine, create_session_factory
 from app.main import create_app
 
-DEFAULT_TEST_DATABASE_URL = "postgresql+psycopg://mindvault:mindvault@localhost:5432/mindvault"
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_TEST_DATABASE_URL = "postgresql+psycopg://mindvault:mindvault@localhost:5433/mindvault_test"
 
 
 def pytest_asyncio_loop_factories(
@@ -28,11 +38,70 @@ def pytest_asyncio_loop_factories(
     return {"selector": asyncio.SelectorEventLoop}
 
 
+def resolve_test_database_url() -> str:
+    explicit = os.environ.get("MINDVAULT_TEST_DATABASE_URL")
+    if explicit:
+        return explicit
+
+    base_raw = os.environ.get("MINDVAULT_DATABASE_URL")
+    if not base_raw:
+        return DEFAULT_TEST_DATABASE_URL
+
+    parsed = make_url(base_raw)
+    db_name = parsed.database or "mindvault"
+    if not db_name.endswith("_test"):
+        parsed = parsed.set(database=f"{db_name}_test")
+    return parsed.render_as_string(hide_password=False)
+
+
+def assert_test_database(database_url: str) -> str:
+    """Refuse destructive operations (downgrade / truncate) unless DB ends in ``_test``."""
+    db_name = make_url(database_url).database
+    if not db_name or not db_name.endswith("_test"):
+        raise RuntimeError(
+            f"Refusing to run destructive test operation against non-test database {db_name!r}; "
+            "database name must end with '_test'."
+        )
+    return db_name
+
+
+def ensure_test_database_exists(database_url: str) -> None:
+    """Create the ``*_test`` database on the same Postgres server if it does not exist."""
+    db_name = assert_test_database(database_url)
+    admin_url = (
+        make_url(database_url)
+        .set(drivername="postgresql", database="postgres")
+        .render_as_string(hide_password=False)
+    )
+    with psycopg.connect(admin_url, autocommit=True) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM pg_database WHERE datname = %s",
+            (db_name,),
+        ).fetchone()
+        if not exists:
+            conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
+
+
+def run_alembic(database_url: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run an Alembic CLI command against the verified ``*_test`` database."""
+    assert_test_database(database_url)
+    env = os.environ.copy()
+    env["MINDVAULT_DATABASE_URL"] = database_url
+    return subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "alembic", *args],
+        cwd=BACKEND_DIR,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def make_settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "environment": "test",
         "log_format": "console",
-        "database_url": os.environ.get("MINDVAULT_DATABASE_URL", DEFAULT_TEST_DATABASE_URL),
+        "database_url": resolve_test_database_url(),
     }
     values.update(overrides)
     # model_validate builds Settings from exactly these values (no .env, no other
@@ -40,9 +109,48 @@ def make_settings(**overrides: object) -> Settings:
     return Settings.model_validate(values)
 
 
+@pytest.fixture(scope="session")
+def test_database_url() -> str:
+    url = resolve_test_database_url()
+    assert_test_database(url)
+    ensure_test_database_exists(url)
+    result = run_alembic(url, "upgrade", "head")
+    assert result.returncode == 0, f"alembic upgrade head failed:\n{result.stdout}\n{result.stderr}"
+    return url
+
+
 @pytest.fixture
-def settings() -> Settings:
-    return make_settings()
+def settings(test_database_url: str) -> Settings:
+    return make_settings(database_url=test_database_url)
+
+
+@pytest.fixture
+async def db_engine(settings: Settings) -> AsyncIterator[AsyncEngine]:
+    engine = create_engine(settings)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+async def db_session(
+    db_engine: AsyncEngine,
+    test_database_url: str,
+) -> AsyncIterator[AsyncSession]:
+    """Yield an AsyncSession and truncate all app tables after each test."""
+    assert_test_database(test_database_url)
+    session_factory: async_sessionmaker[AsyncSession] = create_session_factory(db_engine)
+    async with session_factory() as session:
+        yield session
+    # Clean up between tests without dropping schema.
+    async with db_engine.begin() as conn:
+        await conn.execute(
+            text(
+                "TRUNCATE TABLE collection_documents, documents, collections, "
+                "refresh_tokens, users RESTART IDENTITY CASCADE"
+            )
+        )
 
 
 async def _client_for(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
