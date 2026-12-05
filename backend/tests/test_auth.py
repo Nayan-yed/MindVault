@@ -43,14 +43,16 @@ def _extract_set_cookies(response: httpx.Response) -> dict[str, str]:
     return cookies
 
 
-def test_jwt_secret_is_required_and_cookie_secure_defaults_true() -> None:
+def test_jwt_secret_is_required_and_cookie_secure_defaults_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert Settings.model_fields["cookie_secure"].default is True
 
+    monkeypatch.delenv("MINDVAULT_JWT_SECRET", raising=False)
     with pytest.raises(ValidationError):
-        Settings.model_validate(
-            {
-                "database_url": "postgresql+psycopg://u:p@localhost:5433/mindvault_test",
-            }
+        Settings(
+            _env_file=None,
+            database_url="postgresql+psycopg://u:p@localhost:5433/mindvault_test",
         )
     with pytest.raises(ValidationError, match="32"):
         make_settings(jwt_secret="too-short")
