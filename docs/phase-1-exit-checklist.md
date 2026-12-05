@@ -16,8 +16,8 @@ Checks rerun on `phase-1/1.6-ci` are listed separately from earlier milestone ve
 | Frontend lint (`npm run lint`) | Passed | `eslint` exited `0` |
 | Frontend type check (`npm run typecheck`) | Passed | `tsc --noEmit` exited `0` |
 | Frontend production build (`npm run build`) | Passed | `next build` exited `0`; all 5 routes (`/`, `/login`, `/register`, `/documents`, `/collections`) compiled as static shells (`cacheComponents: true`) |
-| GitHub Actions CI on real PR (`phase-1/1.6-ci` → `main`) | Pending PR | Verified in PR checks (`backend`, `frontend`, `e2e`) after push |
-| Fresh-clone README walkthrough (separate Compose project) | Pending push | Executed from freshly cloned `origin/phase-1/1.6-ci` following only `README.md` |
+| GitHub Actions CI on real PR (`phase-1/1.6-ci` → `main`) | Passed | [PR #1](https://github.com/Nayan-yed/MindVault/pull/1) — [CI run 47487901510](https://github.com/Nayan-yed/MindVault/actions/runs/47487901510): `Backend` (`36s`), `Frontend` (`27s`), `E2E` (`1m40s`) all passed |
+| Fresh-clone README walkthrough (separate Compose project) | Passed | Fresh clone of `origin/phase-1/1.6-ci` (`-p mindvault-fresh-16`, `.env` created from `.env.example` + generated `MINDVAULT_JWT_SECRET`): `postgres`, `api`, `web` healthy; `migrate` exited `0`; `/api/v1/health/live` & `/ready` returned `200` on `:8000` & `:3000`; `POST /api/v1/auth/register` → `201` and `POST /api/v1/documents` → `201` (`sha256_match: true`, `status: uploaded`) via `:3000` |
 
 ## 2. Earlier Milestone Evidence (Historical Runs with Date & Commit)
 
