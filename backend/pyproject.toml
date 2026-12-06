@@ -72,6 +72,10 @@ plugins = ["pydantic.mypy"]
 mypy_path = "."
 packages = ["app", "tests"]
 
+[[tool.mypy.overrides]]
+module = ["pypdfium2", "pypdfium2.*"]
+ignore_missing_imports = true
+
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]
 testpaths = ["tests"]

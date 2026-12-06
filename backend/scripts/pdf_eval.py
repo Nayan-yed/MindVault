@@ -278,7 +278,7 @@ def verify_sample_files(
 
 
 def extract_pypdfium2(pdf_path: Path) -> list[str]:
-    import pypdfium2 as pdfium  # type: ignore[import-not-found]
+    import pypdfium2 as pdfium
 
     doc = pdfium.PdfDocument(str(pdf_path))
     pages: list[str] = []
