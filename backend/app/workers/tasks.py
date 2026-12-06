@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
+from app.services.cleanup_service import cleanup_deleted_and_orphaned_files
 from app.services.ingestion_service import (
     execute_ingestion_job,
     reap_stale_jobs,
@@ -92,4 +93,18 @@ def reap_stale_ingestion_jobs() -> dict[str, int]:
         "failed_crash_limit": report.failed_crash_limit,
         "redispatched_stale_queued": report.redispatched_stale_queued,
         "failed_dispatch_timeout": report.failed_dispatch_timeout,
+    }
+
+
+@celery_app.task(name="app.workers.tasks.cleanup_storage_and_deleted_docs")  # type: ignore[untyped-decorator]
+def cleanup_storage_and_deleted_docs() -> dict[str, int]:
+    """Periodic & on-demand task purging soft-deleted blobs/chunks and old orphan files."""
+    settings = get_settings()
+    configure_logging(settings.log_level, settings.log_format)
+    session_factory = _get_sync_session_factory(settings)
+    report = cleanup_deleted_and_orphaned_files(session_factory, settings)
+    return {
+        "purged_documents": report.purged_documents,
+        "deleted_chunks": report.deleted_chunks,
+        "deleted_orphan_files": report.deleted_orphan_files,
     }

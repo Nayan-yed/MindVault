@@ -49,6 +49,12 @@ class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             text("created_at DESC"),
             postgresql_where=text("deleted_at IS NULL"),
         ),
+        # Cleanup scan for soft-deleted documents whose file/chunks have not yet been purged.
+        Index(
+            "ix_documents_soft_deleted_pending_purge",
+            "deleted_at",
+            postgresql_where=text("deleted_at IS NOT NULL AND file_deleted_at IS NULL"),
+        ),
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -71,3 +77,4 @@ class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     active_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    file_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

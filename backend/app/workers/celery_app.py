@@ -8,21 +8,32 @@ from celery import Celery  # type: ignore[import-untyped]
 
 DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 DEFAULT_REAPER_INTERVAL_SECONDS = 30.0
+DEFAULT_CLEANUP_INTERVAL_SECONDS = 3600.0
 
 
 def _broker_url() -> str:
     return os.environ.get("MINDVAULT_REDIS_URL", DEFAULT_REDIS_URL)
 
 
-def _reaper_interval_seconds() -> float:
-    raw = os.environ.get("MINDVAULT_INGESTION_REAPER_INTERVAL_SECONDS")
+def _env_positive_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
     if raw is None:
-        return DEFAULT_REAPER_INTERVAL_SECONDS
+        return default
     try:
         value = float(raw)
-        return value if value > 0 else DEFAULT_REAPER_INTERVAL_SECONDS
+        return value if value > 0 else default
     except ValueError:
-        return DEFAULT_REAPER_INTERVAL_SECONDS
+        return default
+
+
+_REAPER_INTERVAL = _env_positive_float(
+    "MINDVAULT_INGESTION_REAPER_INTERVAL_SECONDS",
+    DEFAULT_REAPER_INTERVAL_SECONDS,
+)
+_CLEANUP_INTERVAL = _env_positive_float(
+    "MINDVAULT_CLEANUP_INTERVAL_SECONDS",
+    DEFAULT_CLEANUP_INTERVAL_SECONDS,
+)
 
 
 celery_app = Celery(
@@ -30,8 +41,6 @@ celery_app = Celery(
     broker=_broker_url(),
     include=["app.workers.tasks"],
 )
-
-_REAPER_INTERVAL = _reaper_interval_seconds()
 
 celery_app.conf.update(
     task_serializer="json",
@@ -52,6 +61,11 @@ celery_app.conf.update(
             "schedule": _REAPER_INTERVAL,
             # Discard queued reaper copies if worker was down longer than one interval.
             "options": {"expires": max(1.0, _REAPER_INTERVAL - 1.0)},
-        }
+        },
+        "cleanup-deleted-and-orphaned-files": {
+            "task": "app.workers.tasks.cleanup_storage_and_deleted_docs",
+            "schedule": _CLEANUP_INTERVAL,
+            "options": {"expires": max(1.0, _CLEANUP_INTERVAL - 1.0)},
+        },
     },
 )
