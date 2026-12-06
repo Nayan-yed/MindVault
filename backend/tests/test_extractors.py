@@ -40,8 +40,16 @@ def _build_minimal_pdf(pages_text: list[str], *, encrypted: bool = False) -> byt
         next_obj += 2
         page_obj_nums.append(page_num)
         if text:
-            escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-            stream = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET\n".encode("latin-1")
+            # Wrap long text onto multiple lines so it stays inside the 612pt MediaBox.
+            wrapped = [text[i : i + 75] for i in range(0, len(text), 75)]
+            ops = ["BT /F1 10 Tf 50 740 Td"]
+            for idx_line, line in enumerate(wrapped):
+                escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+                if idx_line > 0:
+                    ops.append("0 -12 Td")
+                ops.append(f"({escaped}) Tj")
+            ops.append("ET\n")
+            stream = " ".join(ops).encode("latin-1")
         else:
             stream = b""
         page_entries.append((page_num, content_num, stream))
@@ -422,8 +430,10 @@ async def test_worker_pipeline_extracts_pdf_and_fails_scanned_pdf(
             ).scalar_one()
             assert job_ok.status == "succeeded"
             assert job_ok.stage == "completed"
-            assert doc_ok.status == "uploaded"
-            assert doc_ok.active_version is None
+            assert job_ok.extractor_name == "pypdfium2"
+            assert job_ok.cleaner_version == CLEANER_VERSION
+            assert doc_ok.status == "ready"
+            assert doc_ok.active_version == 1
 
             doc_scan = s.execute(select(Document).where(Document.id == doc_scan_id)).scalar_one()
             job_scan = s.execute(

@@ -27,13 +27,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Protocol
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.models.chunk import Chunk
 from app.models.document import Document
 from app.models.ingestion_job import IngestionJob
 
@@ -217,6 +218,69 @@ async def list_document_jobs(
     return list(rows.all())
 
 
+async def list_document_chunks(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    document_id: uuid.UUID,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[Chunk], int, int | None, IngestionJob | None]:
+    """Return active-version chunks for a user's active document (404 for other users)."""
+    doc = (
+        await session.execute(
+            select(Document).where(
+                Document.id == document_id,
+                Document.user_id == user_id,
+                Document.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise AppError("Document not found", code="not_found", status_code=404)
+
+    if doc.active_version is None:
+        return [], 0, None, None
+
+    total = int(
+        (
+            await session.execute(
+                select(func.count(Chunk.id)).where(
+                    Chunk.user_id == user_id,
+                    Chunk.document_id == doc.id,
+                    Chunk.version == doc.active_version,
+                )
+            )
+        ).scalar_one()
+    )
+    rows = list(
+        (
+            await session.execute(
+                select(Chunk)
+                .where(
+                    Chunk.user_id == user_id,
+                    Chunk.document_id == doc.id,
+                    Chunk.version == doc.active_version,
+                )
+                .order_by(Chunk.chunk_index.asc())
+                .limit(limit)
+                .offset(offset)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    job = (
+        await session.execute(
+            select(IngestionJob).where(
+                IngestionJob.document_id == doc.id,
+                IngestionJob.version == doc.active_version,
+            )
+        )
+    ).scalar_one_or_none()
+    return rows, total, doc.active_version, job
+
+
 # ---------------------------------------------------------------------------
 # Sync worker & reaper helpers
 # ---------------------------------------------------------------------------
@@ -398,7 +462,94 @@ def complete_job(
     job.error_code = None
     job.error_message = None
     job.finished_at = ts
-    # Intentionally do NOT set doc.status = "ready" in 2.2 (chunks are added in 2.4).
+    session.commit()
+    return "succeeded"
+
+
+def complete_job_with_chunks(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    chunks: list[object],
+    extractor_name: str,
+    extractor_version: str,
+    cleaner_version: str,
+    now: datetime | None = None,
+) -> Literal["succeeded", "cancelled", "lease_lost"]:
+    """Atomically persist chunks, swap ``documents.active_version``, and mark ``ready``.
+
+    Runs inside a single transaction under both the ``ingestion_jobs`` lease lock
+    and the ``documents`` row lock. If the caller lost its lease, nothing is
+    written or updated.
+    """
+    from app.ingestion.chunker import DraftChunk
+
+    ts = now or datetime.now(UTC)
+    job = session.execute(
+        select(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if job is None:
+        session.rollback()
+        return "lease_lost"
+
+    doc = session.execute(
+        select(Document).where(Document.id == job.document_id).with_for_update()
+    ).scalar_one_or_none()
+    if doc is None or doc.deleted_at is not None:
+        job.status = "cancelled"
+        job.worker_id = None
+        job.lease_token = None
+        job.lease_expires_at = None
+        job.finished_at = ts
+        session.commit()
+        return "cancelled"
+
+    chunk_models: list[Chunk] = []
+    for item in chunks:
+        assert isinstance(item, DraftChunk)  # noqa: S101
+        chunk_models.append(
+            Chunk(
+                document_id=doc.id,
+                user_id=job.user_id,
+                version=job.version,
+                chunk_index=item.chunk_index,
+                content=item.content,
+                token_count=item.token_count,
+                char_start=item.char_start,
+                char_end=item.char_end,
+                page_start=item.page_start,
+                page_end=item.page_end,
+                section_path=list(item.section_path),
+                chunk_metadata={},
+            )
+        )
+    session.add_all(chunk_models)
+
+    doc.active_version = job.version
+    doc.status = "ready"
+    doc.error_message = None
+
+    job.status = "succeeded"
+    job.stage = "completed"
+    job.extractor_name = extractor_name
+    job.extractor_version = extractor_version
+    job.cleaner_version = cleaner_version
+    job.worker_id = None
+    job.lease_token = None
+    job.lease_expires_at = None
+    job.error_code = None
+    job.error_message = None
+    job.finished_at = ts
+
+    # Remove superseded old-version chunks atomically in the same transaction.
+    session.execute(delete(Chunk).where(Chunk.document_id == doc.id, Chunk.version != job.version))
     session.commit()
     return "succeeded"
 
@@ -540,37 +691,65 @@ def execute_ingestion_job(
     try:
         if process_fn is not None:
             process_fn(doc, claimed)
-        else:
-            from app.ingestion.cleaner import clean_extracted_document
-            from app.ingestion.extractors.registry import extract_document
-
-            file_path = verify_stored_document(settings.upload_dir, doc.storage_key, doc.sha256)
-
             with session_factory() as session:
-                if not advance_job_stage(
-                    session,
-                    job_id=claimed.id,
-                    lease_token=claimed.lease_token,
-                    stage="extracting",
-                ):
-                    return "lease_lost"
-            extracted = extract_document(file_path, doc.mime_type, settings)
+                return complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
 
-            with session_factory() as session:
-                if not advance_job_stage(
-                    session,
-                    job_id=claimed.id,
-                    lease_token=claimed.lease_token,
-                    stage="cleaning",
-                ):
-                    return "lease_lost"
-            cleaned = clean_extracted_document(extracted)
-            if not cleaned.canonical_text.strip():
-                raise PermanentIngestionError(
-                    "NO_EXTRACTABLE_TEXT",
-                    "No extractable text found "
-                    "(scanned or image-only PDFs are not OCR'd in Phase 2)",
-                )
+        from app.ingestion.chunker import chunk_document
+        from app.ingestion.cleaner import clean_extracted_document
+        from app.ingestion.extractors.registry import extract_document
+
+        file_path = verify_stored_document(settings.upload_dir, doc.storage_key, doc.sha256)
+
+        with session_factory() as session:
+            if not advance_job_stage(
+                session,
+                job_id=claimed.id,
+                lease_token=claimed.lease_token,
+                stage="extracting",
+            ):
+                return "lease_lost"
+        extracted = extract_document(file_path, doc.mime_type, settings)
+
+        with session_factory() as session:
+            if not advance_job_stage(
+                session,
+                job_id=claimed.id,
+                lease_token=claimed.lease_token,
+                stage="cleaning",
+            ):
+                return "lease_lost"
+        cleaned = clean_extracted_document(extracted)
+        if not cleaned.canonical_text.strip():
+            raise PermanentIngestionError(
+                "NO_EXTRACTABLE_TEXT",
+                "No extractable text found (scanned or image-only PDFs are not OCR'd in Phase 2)",
+            )
+
+        with session_factory() as session:
+            if not advance_job_stage(
+                session,
+                job_id=claimed.id,
+                lease_token=claimed.lease_token,
+                stage="chunking",
+            ):
+                return "lease_lost"
+        draft_chunks = chunk_document(cleaned, settings)
+        if not draft_chunks:
+            raise PermanentIngestionError(
+                "NO_EXTRACTABLE_TEXT",
+                "Document produced zero chunks after cleaning",
+            )
+
+        with session_factory() as session:
+            return complete_job_with_chunks(
+                session,
+                job_id=claimed.id,
+                lease_token=claimed.lease_token,
+                chunks=list(draft_chunks),
+                extractor_name=cleaned.extractor_name,
+                extractor_version=cleaned.extractor_version,
+                cleaner_version=cleaned.cleaner_version,
+            )
     except TransientIngestionError as exc:
         if claimed.attempt_count < claimed.max_attempts:
             with session_factory() as session:
@@ -634,9 +813,6 @@ def execute_ingestion_job(
                 error_code="INTERNAL_ERROR",
                 error_message=f"Unexpected ingestion failure: {type(exc).__name__}",
             )
-
-    with session_factory() as session:
-        return complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
 
 
 def reap_stale_jobs(
