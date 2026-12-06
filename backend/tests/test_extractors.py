@@ -443,5 +443,7 @@ async def test_worker_pipeline_extracts_pdf_and_fails_scanned_pdf(
             assert job_scan.error_code == "NO_EXTRACTABLE_TEXT"
             assert job_scan.attempt_count == 1
             assert doc_scan.status == "failed"
+            assert doc_scan.error_message is not None
+            assert "No extractable text" in doc_scan.error_message
     finally:
         sync_engine.dispose()
