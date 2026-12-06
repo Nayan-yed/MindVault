@@ -7,6 +7,8 @@ after authentication succeeds — so unauthenticated uploads are rejected with
 ``401`` before Starlette ever parses or spools the multipart body.
 """
 
+import asyncio
+import logging
 import uuid
 from typing import Annotated
 
@@ -22,6 +24,7 @@ from app.core.errors import AppError
 from app.db.session import get_db_session
 from app.models.user import User
 from app.schemas.document import DocumentListResponse, DocumentRenameRequest, DocumentResponse
+from app.schemas.ingestion import IngestionJobListResponse, IngestionJobResponse
 from app.services.document_service import (
     build_content_disposition,
     delete_document,
@@ -30,6 +33,14 @@ from app.services.document_service import (
     rename_document,
     upload_document,
 )
+from app.services.ingestion_service import (
+    JobDispatcher,
+    create_ingestion_job,
+    list_document_jobs,
+    record_job_dispatched,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -37,6 +48,11 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 def _get_storage(request: Request) -> FileStorage:
     storage: FileStorage = request.app.state.storage
     return storage
+
+
+def _get_dispatcher(request: Request) -> JobDispatcher:
+    dispatcher: JobDispatcher = request.app.state.dispatcher
+    return dispatcher
 
 
 @router.post("", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
@@ -68,6 +84,25 @@ async def upload(
         )
     finally:
         await raw_file.close()
+
+    # Commit the ingestion job before dispatching to Celery; if dispatch fails
+    # (e.g., temporary broker outage), the committed queued job will be picked
+    # up by the periodic reaper without losing the upload.
+    job = await create_ingestion_job(
+        session,
+        document_id=doc.id,
+        user_id=current_user.id,
+        max_attempts=settings.ingestion_max_attempts,
+    )
+    dispatcher = _get_dispatcher(request)
+    try:
+        task_id = await asyncio.to_thread(dispatcher.dispatch_ingestion, job.id)
+        await record_job_dispatched(session, job_id=job.id, celery_task_id=task_id)
+    except Exception as exc:
+        logger.warning(
+            "Failed to dispatch ingestion job after upload; reaper will recover it",
+            extra={"document_id": str(doc.id), "job_id": str(job.id), "error": repr(exc)},
+        )
 
     return DocumentResponse.model_validate(doc)
 
@@ -157,3 +192,19 @@ async def download_document(
         media_type=doc.mime_type,
         headers=headers,
     )
+
+
+@router.get("/{document_id}/jobs", response_model=IngestionJobListResponse)
+async def list_jobs_for_document(
+    document_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> IngestionJobListResponse:
+    jobs = await list_document_jobs(
+        session,
+        user_id=current_user.id,
+        document_id=document_id,
+        limit=limit,
+    )
+    return IngestionJobListResponse(items=[IngestionJobResponse.model_validate(j) for j in jobs])

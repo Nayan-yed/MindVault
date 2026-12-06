@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
@@ -32,6 +32,7 @@ from app.core.file_validation import StreamingFileValidator, resolve_allowed_for
 from app.core.pagination import decode_cursor, encode_cursor
 from app.models.collection_document import CollectionDocument
 from app.models.document import Document
+from app.models.ingestion_job import IngestionJob
 
 logger = logging.getLogger(__name__)
 
@@ -265,9 +266,15 @@ async def delete_document(
         raise AppError("Document not found", code="not_found", status_code=404)
 
     storage_key = doc.storage_key
-    doc.deleted_at = datetime.now(UTC)
+    now = datetime.now(UTC)
+    doc.deleted_at = now
     await session.execute(
         delete(CollectionDocument).where(CollectionDocument.document_id == doc.id)
+    )
+    await session.execute(
+        update(IngestionJob)
+        .where(IngestionJob.document_id == doc.id, IngestionJob.status == "queued")
+        .values(status="cancelled", finished_at=now)
     )
     await session.commit()
 

@@ -21,6 +21,7 @@ from app.db.session import create_engine, create_session_factory
 from app.middleware.body_limit import BodySizeLimitMiddleware
 from app.middleware.origin_check import OriginCheckMiddleware
 from app.middleware.request_id import RequestIdMiddleware
+from app.workers.tasks import CeleryJobDispatcher
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.rate_limiter = InMemoryRateLimiter(max_keys=settings.rate_limit_max_keys)
     app.state.storage = LocalFileStorage(settings.upload_dir)
+    app.state.dispatcher = CeleryJobDispatcher(settings.redis_url)
 
     register_exception_handlers(app)
     # Middleware order: last added is outermost.

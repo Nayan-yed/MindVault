@@ -12,7 +12,7 @@ async def test_ready_returns_ok_with_real_database(client: httpx.AsyncClient) ->
     response = await client.get("/api/v1/health/ready")
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"status": "ok", "checks": {"database": "ok"}}
+    assert response.json() == {"status": "ok", "checks": {"database": "ok", "redis": "ok"}}
 
 
 async def test_ready_returns_503_when_database_unreachable(
@@ -21,7 +21,21 @@ async def test_ready_returns_503_when_database_unreachable(
     response = await client_without_db.get("/api/v1/health/ready")
 
     assert response.status_code == 503
-    assert response.json() == {"status": "unavailable", "checks": {"database": "error"}}
+    body = response.json()
+    assert body["status"] == "unavailable"
+    assert body["checks"]["database"] == "error"
+
+
+async def test_ready_returns_503_when_redis_unreachable(
+    client_without_redis: httpx.AsyncClient,
+) -> None:
+    response = await client_without_redis.get("/api/v1/health/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "unavailable",
+        "checks": {"database": "ok", "redis": "error"},
+    }
 
 
 async def test_live_does_not_depend_on_database(client_without_db: httpx.AsyncClient) -> None:
