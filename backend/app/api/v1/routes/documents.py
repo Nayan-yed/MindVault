@@ -22,6 +22,8 @@ from app.api.v1.deps import get_current_user
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.db.session import get_db_session
+from app.models.document import Document
+from app.models.ingestion_job import IngestionJob
 from app.models.user import User
 from app.schemas.document import DocumentListResponse, DocumentRenameRequest, DocumentResponse
 from app.schemas.ingestion import (
@@ -41,6 +43,7 @@ from app.services.document_service import (
 from app.services.ingestion_service import (
     JobDispatcher,
     create_ingestion_job,
+    get_latest_jobs_for_documents,
     list_document_chunks,
     list_document_jobs,
     record_job_dispatched,
@@ -49,6 +52,20 @@ from app.services.ingestion_service import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["documents"])
+
+
+def _to_document_response(doc: Document, latest_job: IngestionJob | None) -> DocumentResponse:
+    base = DocumentResponse.model_validate(doc)
+    if latest_job is None:
+        return base
+    return base.model_copy(
+        update={
+            "latest_job_status": latest_job.status,
+            "latest_job_stage": latest_job.stage,
+            "latest_job_error_code": latest_job.error_code,
+            "latest_job_error_message": latest_job.error_message,
+        }
+    )
 
 
 def _get_storage(request: Request) -> FileStorage:
@@ -104,13 +121,14 @@ async def upload(
     try:
         task_id = await asyncio.to_thread(dispatcher.dispatch_ingestion, job.id)
         await record_job_dispatched(session, job_id=job.id, celery_task_id=task_id)
+        await session.refresh(job)
     except Exception as exc:
         logger.warning(
             "Failed to dispatch ingestion job after upload; reaper will recover it",
             extra={"document_id": str(doc.id), "job_id": str(job.id), "error": repr(exc)},
         )
 
-    return DocumentResponse.model_validate(doc)
+    return _to_document_response(doc, job)
 
 
 @router.get("", response_model=DocumentListResponse)
@@ -126,8 +144,12 @@ async def list_user_documents(
         limit=limit,
         cursor=cursor,
     )
+    latest_jobs = await get_latest_jobs_for_documents(
+        session,
+        document_ids=[r.id for r in rows],
+    )
     return DocumentListResponse(
-        items=[DocumentResponse.model_validate(r) for r in rows],
+        items=[_to_document_response(r, latest_jobs.get(r.id)) for r in rows],
         next_cursor=next_cursor,
     )
 
@@ -139,7 +161,8 @@ async def read_document(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> DocumentResponse:
     doc = await get_document(session, user_id=current_user.id, document_id=document_id)
-    return DocumentResponse.model_validate(doc)
+    latest_jobs = await get_latest_jobs_for_documents(session, document_ids=[doc.id])
+    return _to_document_response(doc, latest_jobs.get(doc.id))
 
 
 @router.patch("/{document_id}", response_model=DocumentResponse)
@@ -155,7 +178,8 @@ async def patch_document(
         document_id=document_id,
         title=payload.title,
     )
-    return DocumentResponse.model_validate(doc)
+    latest_jobs = await get_latest_jobs_for_documents(session, document_ids=[doc.id])
+    return _to_document_response(doc, latest_jobs.get(doc.id))
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -216,6 +240,37 @@ async def list_jobs_for_document(
     return IngestionJobListResponse(items=[IngestionJobResponse.model_validate(j) for j in jobs])
 
 
+@router.post(
+    "/{document_id}/reprocess",
+    response_model=IngestionJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def reprocess_document(
+    document_id: uuid.UUID,
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> IngestionJobResponse:
+    settings: Settings = request.app.state.settings
+    job = await create_ingestion_job(
+        session,
+        document_id=document_id,
+        user_id=current_user.id,
+        max_attempts=settings.ingestion_max_attempts,
+    )
+    dispatcher = _get_dispatcher(request)
+    try:
+        task_id = await asyncio.to_thread(dispatcher.dispatch_ingestion, job.id)
+        await record_job_dispatched(session, job_id=job.id, celery_task_id=task_id)
+        await session.refresh(job)
+    except Exception as exc:
+        logger.warning(
+            "Failed to dispatch reprocess job; reaper will recover it",
+            extra={"document_id": str(document_id), "job_id": str(job.id), "error": repr(exc)},
+        )
+    return IngestionJobResponse.model_validate(job)
+
+
 @router.get("/{document_id}/chunks", response_model=ChunkListResponse)
 async def list_chunks_for_document(
     document_id: uuid.UUID,
@@ -234,6 +289,7 @@ async def list_chunks_for_document(
     return ChunkListResponse(
         items=[ChunkResponse.model_validate(c) for c in chunks],
         total=total,
+        version=active_version,
         active_version=active_version,
         extractor_name=job.extractor_name if job is not None else None,
         extractor_version=job.extractor_version if job is not None else None,
