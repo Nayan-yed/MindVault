@@ -62,7 +62,12 @@ All three are permissively licensed and compatible with MindVault AI's [Apache L
 | `06_Paper.pdf` (p. 2) | `pypdf` | **81.76%** | `80.33%` | `80.89%` | `0.56%` | `1054 / 746` |
 | `06_Paper.pdf` (p. 2) | `pdfplumber` | `39.33%` | `28.09%` | `48.98%` | `20.90%` | `1054 / 420` |
 
-> **Observation on `06_Paper.pdf` (p. 2):** Both `pypdfium2` (`5,982` normalized chars) and `pypdf` (`5,985` chars) extracted virtually identical text streams with near-zero reading-order distortion (`0.45%`–`0.56%` order gap) compared against `paper_page2.txt` (`8,489` normalized chars). By contrast, `pdfplumber` suffered severe two-column reading-order scrambling (`20.90%` order gap) and merged adjacent words across columns (`420` words vs `743`–`746`).
+> **Diff explanation for `06_Paper.pdf` (p. 2):** Diffing `pypdfium2`'s page-2 output against `paper_page2.txt` accounts for 100% of the `81.74%` raw score gap:
+> 1. **Reference includes page-1 text (`329` words):** `ref[0:329]` is the opening of Section I from viewer **page 1** of `06_Paper.pdf`, not page 2.
+> 2. **Running header & footer (`18` extra words):** `pypdfium2` extracted page 2's running header (`14` words) and page footer (`4` words), which `paper_page2.txt` omitted.
+> 3. **Hyphen glyph encoding (`3` words):** Three hyphenated words in the PDF's font map emitted ASCII control character `\x02` instead of `-` (to be handled in the Phase 2.3 text cleaner).
+>
+> Comparing only page 2's body (`725` words, `5,856` chars), `pypdfium2` achieved **99.95% char similarity** and **99.59% word-order accuracy** (`0.00%` order gap). By contrast, `pdfplumber` suffered severe two-column reading-order scrambling (`20.90%` order gap) and merged adjacent words across columns (`420` words vs `743`–`746`).
 
 ### 3.2 Table Extraction
 
@@ -108,10 +113,17 @@ All three libraries return empty text (`0` characters) on the synthetic image-on
 3. **Clean scanned-PDF detection:** Returns `0` characters in `1.36 ms` on `03_Scanned.pdf`, enabling deterministic `NO_EXTRACTABLE_TEXT` errors.
 4. **Licence:** Fully permissive (`Apache-2.0` / `BSD-3-Clause`), no AGPL obligations.
 
+### Known Limits of This Evaluation
+
+- **Small sample size:** Only **5 reference pages** were scored (plus `1` unscored scanned PDF), which is a directional sanity check rather than a broad statistical benchmark.
+- **Synthetic test files:** `05_Novel.pdf` and `03_Scanned.pdf` are synthetic test files and do not represent real published book layouts or real scanner output.
+- **Tiny table samples:** Tabular scoring covered only `11` rows / `62` cells in `01_Tables.pdf` and `6` rows / `12` cells in `06_Paper.pdf`, which does not exercise complex merged-cell or multi-page tables.
+- **Reference boundary differences:** `paper_page2.txt` included `329` words from page 1 and omitted page 2's running header and footer; both raw and body-aligned figures are reported above for transparency.
+
 ### Known Limitations & Mitigations for Phase 2.3+
 
 - **No structured table serialization:** `pypdfium2` extracts linear text (`100%` in-order cell recall on `01_Tables.pdf`), but wrapped multi-line table cells split across lines (`9.09%` single-line row preservation) without explicit `|` column delimiters. Acceptable for Phase 2 RAG chunking; if structured table-QA is needed later, a targeted table parser can be layered on.
 - **Native C++ dependency (PDFium):** Unlike pure-Python `pypdf`, `pypdfium2` bundles native `libpdfium` wheels (~4 MiB). We must explicitly `.close()` `textpage`, `page`, and `doc` objects in `try/finally` blocks and configure `worker_max_tasks_per_child` in Celery so native memory is reclaimed.
 - **No OCR:** Image-only/scanned PDFs produce `0` extracted characters. In 2.3, empty cleaned output fails deterministically with `NO_EXTRACTABLE_TEXT` (OCR deferred beyond Phase 2).
 - **Encrypted PDFs:** Password-protected PDFs raise `PdfiumError` on open and will be mapped to a deterministic `ENCRYPTED_PDF` error code in 2.3.
-- **Corpus limitations:** `05_Novel.pdf` and `03_Scanned.pdf` are synthetic test files and do not substitute for real published book layouts or real noisy scanner captures.
+- **Font hyphen control characters:** As observed on `06_Paper.pdf`, some PDFs encode hyphens as `\x02`; the Phase 2.3 cleaner will normalize control-char hyphens cleanly.
