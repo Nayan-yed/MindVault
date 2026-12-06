@@ -218,6 +218,36 @@ async def list_document_jobs(
     return list(rows.all())
 
 
+async def get_latest_jobs_for_documents(
+    session: AsyncSession,
+    *,
+    document_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, IngestionJob]:
+    """Fetch the highest-version ingestion job per document in a single query."""
+    if not document_ids:
+        return {}
+    ranked = (
+        select(
+            IngestionJob.id.label("job_id"),
+            func.row_number()
+            .over(
+                partition_by=IngestionJob.document_id,
+                order_by=IngestionJob.version.desc(),
+            )
+            .label("rn"),
+        )
+        .where(IngestionJob.document_id.in_(document_ids))
+        .subquery()
+    )
+    stmt = (
+        select(IngestionJob)
+        .join(ranked, IngestionJob.id == ranked.c.job_id)
+        .where(ranked.c.rn == 1)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return {row.document_id: row for row in rows}
+
+
 async def list_document_chunks(
     session: AsyncSession,
     *,

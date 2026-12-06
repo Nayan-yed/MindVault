@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     chunk_max_tokens: int = Field(default=512, ge=16, le=512)
     chunk_overlap_tokens: int = Field(default=64, ge=0, le=256)
 
+    # --- Storage cleanup (soft-deleted purge & orphan sweep) ---
+    soft_delete_grace_seconds: int = Field(default=86_400, ge=0)
+    orphan_file_min_age_seconds: int = Field(default=3_600, ge=0)
+    cleanup_interval_seconds: int = Field(default=3_600, ge=1)
+
     # --- Authentication ---
     # Required with NO default: startup fails immediately if unset or weak.
     jwt_secret: SecretStr

@@ -53,6 +53,7 @@ class ChunkResponse(BaseModel):
 class ChunkListResponse(BaseModel):
     items: list[ChunkResponse]
     total: int
+    version: int | None = None
     active_version: int | None
     extractor_name: str | None = None
     extractor_version: str | None = None

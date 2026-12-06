@@ -18,6 +18,11 @@ class DocumentResponse(BaseModel):
     source_type: str
     status: str
     active_version: int | None
+    error_message: str | None = None
+    latest_job_status: str | None = None
+    latest_job_stage: str | None = None
+    latest_job_error_code: str | None = None
+    latest_job_error_message: str | None = None
     created_at: datetime
     updated_at: datetime
 
