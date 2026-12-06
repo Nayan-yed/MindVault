@@ -1,0 +1,715 @@
+"""Ingestion job lifecycle: enqueueing, atomic lease claiming, retries, and reaping.
+
+Design invariants:
+* Postgres (``ingestion_jobs``) is the single source of truth for job state.
+* Workers claim a ``queued`` job atomically with a unique ``lease_token`` and
+  increment ``attempt_count`` **on claim**, so poison files that crash the
+  worker cannot be redelivered forever.
+* Every state transition from ``running`` checks ``lease_token``; a worker that
+  lost its lease cannot commit results or mutate ``documents``.
+* Transient errors release the lease back to ``queued`` (under a ``lease_token``
+  check) **before** scheduling a retry, so the retry can claim it.
+* In Milestone 2.2, jobs never set ``documents.status = 'ready'`` (reserved for
+  2.4 after chunks are atomically persisted).
+* A failed reprocess preserves any previous ``documents.active_version`` and
+  keeps ``documents.status = 'ready'`` so existing chunks stay readable.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import random
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal, Protocol
+
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import Settings
+from app.core.errors import AppError
+from app.models.document import Document
+from app.models.ingestion_job import IngestionJob
+
+logger = logging.getLogger(__name__)
+
+_ACTIVE_JOB_CONSTRAINT = "uq_ingestion_jobs_document_active"
+_VERIFY_CHUNK_SIZE = 65_536
+
+
+class JobDispatcher(Protocol):
+    """Abstraction over Celery task dispatch so tests can inject fakes or failure modes."""
+
+    def dispatch_ingestion(self, job_id: uuid.UUID, *, countdown: int = 0) -> str: ...
+
+
+class TransientIngestionError(Exception):
+    """Retryable failure (e.g., temporary storage I/O or DB hiccup)."""
+
+    def __init__(self, error_code: str, message: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+
+
+class PermanentIngestionError(Exception):
+    """Deterministic failure that must not be retried."""
+
+    def __init__(self, error_code: str, message: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class ClaimedJob:
+    id: uuid.UUID
+    document_id: uuid.UUID
+    user_id: uuid.UUID
+    version: int
+    attempt_count: int
+    max_attempts: int
+    lease_token: uuid.UUID
+    worker_id: str
+
+
+@dataclass(frozen=True)
+class ReaperReport:
+    requeued_expired: int
+    failed_crash_limit: int
+    redispatched_stale_queued: int
+    failed_dispatch_timeout: int
+
+
+def _constraint_name(exc: IntegrityError) -> str | None:
+    diag = getattr(exc.orig, "diag", None)
+    name = getattr(diag, "constraint_name", None)
+    return name if isinstance(name, str) else None
+
+
+def compute_retry_backoff_seconds(
+    attempt_count: int,
+    *,
+    base_delay_seconds: int,
+    max_delay_seconds: int,
+) -> int:
+    """Compute bounded exponential backoff with small jitter."""
+    if base_delay_seconds <= 0:
+        return 0
+    raw = float(min(max_delay_seconds, base_delay_seconds * (2 ** max(0, attempt_count - 1))))
+    jitter = random.uniform(0.0, min(1.0, raw * 0.25))  # noqa: S311
+    return round(min(float(max_delay_seconds), raw + jitter))
+
+
+# ---------------------------------------------------------------------------
+# Async API-side helpers
+# ---------------------------------------------------------------------------
+
+
+async def create_ingestion_job(
+    session: AsyncSession,
+    *,
+    document_id: uuid.UUID,
+    user_id: uuid.UUID,
+    max_attempts: int,
+) -> IngestionJob:
+    """Create and commit a new ``queued`` ingestion job under a document row lock."""
+    doc = (
+        await session.execute(
+            select(Document)
+            .where(Document.id == document_id, Document.user_id == user_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if doc is None or doc.deleted_at is not None:
+        raise AppError("Document not found", code="not_found", status_code=404)
+
+    max_job_version = (
+        await session.execute(
+            select(func.coalesce(func.max(IngestionJob.version), 0)).where(
+                IngestionJob.document_id == doc.id
+            )
+        )
+    ).scalar_one()
+    next_version = max(int(max_job_version), int(doc.active_version or 0)) + 1
+
+    job = IngestionJob(
+        document_id=doc.id,
+        user_id=user_id,
+        version=next_version,
+        status="queued",
+        stage="queued",
+        attempt_count=0,
+        max_attempts=max_attempts,
+        dispatch_count=0,
+    )
+    session.add(job)
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        if _constraint_name(exc) == _ACTIVE_JOB_CONSTRAINT:
+            raise AppError(
+                "An ingestion job is already active for this document",
+                code="job_already_active",
+                status_code=409,
+            ) from exc
+        raise
+
+    await session.refresh(job)
+    return job
+
+
+async def record_job_dispatched(
+    session: AsyncSession,
+    *,
+    job_id: uuid.UUID,
+    celery_task_id: str,
+) -> None:
+    """Persist dispatch metadata after Celery accepts the task."""
+    now = datetime.now(UTC)
+    await session.execute(
+        update(IngestionJob)
+        .where(IngestionJob.id == job_id, IngestionJob.status == "queued")
+        .values(
+            celery_task_id=celery_task_id,
+            dispatch_count=IngestionJob.dispatch_count + 1,
+            last_dispatched_at=now,
+        )
+    )
+    await session.commit()
+
+
+async def list_document_jobs(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    document_id: uuid.UUID,
+    limit: int = 20,
+) -> list[IngestionJob]:
+    """Return ingestion jobs for a user's active document, newest version first."""
+    doc_exists = (
+        await session.execute(
+            select(Document.id).where(
+                Document.id == document_id,
+                Document.user_id == user_id,
+                Document.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if doc_exists is None:
+        raise AppError("Document not found", code="not_found", status_code=404)
+
+    rows = (
+        await session.execute(
+            select(IngestionJob)
+            .where(IngestionJob.document_id == document_id, IngestionJob.user_id == user_id)
+            .order_by(IngestionJob.version.desc())
+            .limit(limit)
+        )
+    ).scalars()
+    return list(rows.all())
+
+
+# ---------------------------------------------------------------------------
+# Sync worker & reaper helpers
+# ---------------------------------------------------------------------------
+
+
+def claim_job(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    worker_id: str,
+    lease_seconds: int,
+    now: datetime | None = None,
+) -> ClaimedJob | None:
+    """Atomically claim a queued job with a new lease and increment attempt_count."""
+    ts = now or datetime.now(UTC)
+    lease_token = uuid.uuid4()
+    lease_expires_at = ts + timedelta(seconds=lease_seconds)
+
+    stmt = (
+        update(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "queued",
+            IngestionJob.attempt_count < IngestionJob.max_attempts,
+        )
+        .values(
+            status="running",
+            stage="verifying",
+            attempt_count=IngestionJob.attempt_count + 1,
+            worker_id=worker_id,
+            lease_token=lease_token,
+            lease_expires_at=lease_expires_at,
+            started_at=func.coalesce(IngestionJob.started_at, ts),
+        )
+        .returning(
+            IngestionJob.id,
+            IngestionJob.document_id,
+            IngestionJob.user_id,
+            IngestionJob.version,
+            IngestionJob.attempt_count,
+            IngestionJob.max_attempts,
+            IngestionJob.lease_token,
+            IngestionJob.worker_id,
+        )
+    )
+    row = session.execute(stmt).first()
+    if row is None:
+        session.rollback()
+        return None
+
+    session.commit()
+    return ClaimedJob(
+        id=row.id,
+        document_id=row.document_id,
+        user_id=row.user_id,
+        version=row.version,
+        attempt_count=row.attempt_count,
+        max_attempts=row.max_attempts,
+        lease_token=row.lease_token,
+        worker_id=row.worker_id,
+    )
+
+
+def renew_lease(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    lease_seconds: int,
+    now: datetime | None = None,
+) -> bool:
+    """Extend a running job's lease only if the caller still holds ``lease_token``."""
+    ts = now or datetime.now(UTC)
+    row = session.execute(
+        update(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .values(lease_expires_at=ts + timedelta(seconds=lease_seconds))
+        .returning(IngestionJob.id)
+    ).first()
+    session.commit()
+    return row is not None
+
+
+def release_lease_for_retry(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    error_code: str,
+    error_message: str,
+    now: datetime | None = None,
+) -> bool:
+    """Release lease and return job to ``queued`` under ``lease_token`` fencing.
+
+    Must be called BEFORE scheduling the Celery retry so the retry can claim the job.
+    """
+    ts = now or datetime.now(UTC)
+    row = session.execute(
+        update(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .values(
+            status="queued",
+            stage="queued",
+            worker_id=None,
+            lease_token=None,
+            lease_expires_at=None,
+            error_code=error_code,
+            error_message=error_message,
+            last_dispatched_at=ts,
+        )
+        .returning(IngestionJob.id)
+    ).first()
+    session.commit()
+    return row is not None
+
+
+def _apply_document_failure_state(doc: Document, error_message: str) -> None:
+    """Update document status on job failure while preserving any previous active version."""
+    if doc.deleted_at is not None:
+        return
+    if doc.active_version is not None:
+        # Previous version remains readable: never downgrade a ready document to failed.
+        doc.status = "ready"
+        return
+    doc.status = "failed"
+    doc.error_message = error_message
+
+
+def complete_job(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    now: datetime | None = None,
+) -> Literal["succeeded", "cancelled", "lease_lost"]:
+    """Finalize a job in Milestone 2.2 under document lock + lease_token fencing.
+
+    Never sets ``documents.status = 'ready'`` (deferred to Milestone 2.4).
+    """
+    ts = now or datetime.now(UTC)
+    job = session.execute(
+        select(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if job is None:
+        session.rollback()
+        return "lease_lost"
+
+    doc = session.execute(
+        select(Document).where(Document.id == job.document_id).with_for_update()
+    ).scalar_one_or_none()
+    if doc is None or doc.deleted_at is not None:
+        job.status = "cancelled"
+        job.worker_id = None
+        job.lease_token = None
+        job.lease_expires_at = None
+        job.finished_at = ts
+        session.commit()
+        return "cancelled"
+
+    job.status = "succeeded"
+    job.stage = "completed"
+    job.worker_id = None
+    job.lease_token = None
+    job.lease_expires_at = None
+    job.error_code = None
+    job.error_message = None
+    job.finished_at = ts
+    # Intentionally do NOT set doc.status = "ready" in 2.2 (chunks are added in 2.4).
+    session.commit()
+    return "succeeded"
+
+
+def fail_job_permanently(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    error_code: str,
+    error_message: str,
+    now: datetime | None = None,
+) -> Literal["failed", "lease_lost"]:
+    """Mark a running job failed under ``lease_token`` fencing."""
+    ts = now or datetime.now(UTC)
+    job = session.execute(
+        select(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if job is None:
+        session.rollback()
+        return "lease_lost"
+
+    doc = session.execute(
+        select(Document).where(Document.id == job.document_id).with_for_update()
+    ).scalar_one_or_none()
+
+    job.status = "failed"
+    job.worker_id = None
+    job.lease_token = None
+    job.lease_expires_at = None
+    job.error_code = error_code
+    job.error_message = error_message
+    job.finished_at = ts
+    if doc is not None:
+        _apply_document_failure_state(doc, error_message)
+
+    session.commit()
+    return "failed"
+
+
+def verify_stored_document(upload_dir: Path, storage_key: str, expected_sha256: str) -> None:
+    """Verify the uploaded file exists on disk and matches its recorded SHA-256."""
+    base = upload_dir.resolve()
+    target = (base / storage_key).resolve()
+    if base not in target.parents:
+        raise PermanentIngestionError("INVALID_STORAGE_KEY", "Document storage key is invalid")
+
+    if not target.is_file():
+        raise PermanentIngestionError("FILE_MISSING", "Uploaded file is missing from storage")
+
+    hasher = hashlib.sha256()
+    try:
+        with target.open("rb") as fh:
+            while True:
+                chunk = fh.read(_VERIFY_CHUNK_SIZE)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+    except FileNotFoundError as exc:
+        raise PermanentIngestionError(
+            "FILE_MISSING", "Uploaded file is missing from storage"
+        ) from exc
+    except OSError as exc:
+        raise TransientIngestionError(
+            "STORAGE_IO_ERROR", f"Transient storage error: {exc}"
+        ) from exc
+
+    if hasher.hexdigest() != expected_sha256:
+        raise PermanentIngestionError(
+            "CHECKSUM_MISMATCH",
+            "Stored file checksum does not match document metadata",
+        )
+
+
+ProcessFn = Callable[[Document, ClaimedJob], None]
+
+
+def execute_ingestion_job(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    *,
+    job_id: uuid.UUID,
+    worker_id: str,
+    dispatch_fn: Callable[[uuid.UUID, int], str | None],
+    process_fn: ProcessFn | None = None,
+) -> str:
+    """Run one worker execution of ``job_id`` with atomic claim, retries, and lease fencing."""
+    with session_factory() as session:
+        claimed = claim_job(
+            session,
+            job_id=job_id,
+            worker_id=worker_id,
+            lease_seconds=settings.ingestion_lease_seconds,
+        )
+    if claimed is None:
+        logger.info(
+            "Skipping ingestion job (already claimed or finished)", extra={"job_id": str(job_id)}
+        )
+        return "skipped"
+
+    with session_factory() as session:
+        doc = session.execute(
+            select(Document).where(Document.id == claimed.document_id)
+        ).scalar_one_or_none()
+
+    if doc is None or doc.deleted_at is not None:
+        with session_factory() as session:
+            return complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
+
+    try:
+        if process_fn is not None:
+            process_fn(doc, claimed)
+        else:
+            verify_stored_document(settings.upload_dir, doc.storage_key, doc.sha256)
+    except TransientIngestionError as exc:
+        if claimed.attempt_count < claimed.max_attempts:
+            with session_factory() as session:
+                released = release_lease_for_retry(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    error_code=exc.error_code,
+                    error_message=exc.message,
+                )
+            if not released:
+                logger.warning(
+                    "Lost lease before releasing transient retry",
+                    extra={"job_id": str(claimed.id)},
+                )
+                return "lease_lost"
+            countdown = compute_retry_backoff_seconds(
+                claimed.attempt_count,
+                base_delay_seconds=settings.ingestion_retry_base_delay_seconds,
+                max_delay_seconds=settings.ingestion_retry_max_delay_seconds,
+            )
+            task_id = dispatch_fn(claimed.id, countdown)
+            if task_id is not None:
+                with session_factory() as session:
+                    session.execute(
+                        update(IngestionJob)
+                        .where(IngestionJob.id == claimed.id, IngestionJob.status == "queued")
+                        .values(
+                            celery_task_id=task_id,
+                            dispatch_count=IngestionJob.dispatch_count + 1,
+                            last_dispatched_at=datetime.now(UTC),
+                        )
+                    )
+                    session.commit()
+            return "requeued"
+
+        with session_factory() as session:
+            return fail_job_permanently(
+                session,
+                job_id=claimed.id,
+                lease_token=claimed.lease_token,
+                error_code="MAX_RETRIES_EXCEEDED",
+                error_message=f"{exc.message} (exhausted {claimed.max_attempts} attempts)",
+            )
+    except PermanentIngestionError as exc:
+        with session_factory() as session:
+            return fail_job_permanently(
+                session,
+                job_id=claimed.id,
+                lease_token=claimed.lease_token,
+                error_code=exc.error_code,
+                error_message=exc.message,
+            )
+    except Exception as exc:
+        logger.exception("Unexpected error during ingestion job", extra={"job_id": str(claimed.id)})
+        with session_factory() as session:
+            return fail_job_permanently(
+                session,
+                job_id=claimed.id,
+                lease_token=claimed.lease_token,
+                error_code="INTERNAL_ERROR",
+                error_message=f"Unexpected ingestion failure: {type(exc).__name__}",
+            )
+
+    with session_factory() as session:
+        return complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
+
+
+def reap_stale_jobs(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    *,
+    dispatch_fn: Callable[[uuid.UUID, int], str | None],
+    now: datetime | None = None,
+) -> ReaperReport:
+    """Recover expired-lease running jobs and stale queued jobs."""
+    ts = now or datetime.now(UTC)
+    requeued_expired = 0
+    failed_crash_limit = 0
+    redispatched_stale_queued = 0
+    failed_dispatch_timeout = 0
+
+    to_dispatch: list[uuid.UUID] = []
+
+    # 1. Reclaim running jobs whose lease expired (e.g., worker crashed / OOM / SIGKILL).
+    with session_factory() as session:
+        expired_jobs = list(
+            session.execute(
+                select(IngestionJob)
+                .where(
+                    IngestionJob.status == "running",
+                    IngestionJob.lease_expires_at.is_not(None),
+                    IngestionJob.lease_expires_at < ts,
+                )
+                .with_for_update(skip_locked=True)
+            )
+            .scalars()
+            .all()
+        )
+        for job in expired_jobs:
+            if job.attempt_count < job.max_attempts:
+                job.status = "queued"
+                job.stage = "queued"
+                job.worker_id = None
+                job.lease_token = None
+                job.lease_expires_at = None
+                job.dispatch_count += 1
+                job.last_dispatched_at = ts
+                to_dispatch.append(job.id)
+                requeued_expired += 1
+            else:
+                doc = session.execute(
+                    select(Document).where(Document.id == job.document_id).with_for_update()
+                ).scalar_one_or_none()
+                err_msg = (
+                    f"Ingestion failed after {job.attempt_count} attempts "
+                    "due to expired worker lease"
+                )
+                job.status = "failed"
+                job.worker_id = None
+                job.lease_token = None
+                job.lease_expires_at = None
+                job.error_code = "WORKER_CRASH_LIMIT"
+                job.error_message = err_msg
+                job.finished_at = ts
+                if doc is not None:
+                    _apply_document_failure_state(doc, err_msg)
+                failed_crash_limit += 1
+        session.commit()
+
+    # 2. Recover stale queued jobs (missed send_task or broker message loss).
+    #    Jobs waiting within ingestion_stale_queued_seconds behind a busy worker are untouched.
+    stale_cutoff = ts - timedelta(seconds=settings.ingestion_stale_queued_seconds)
+    with session_factory() as session:
+        stale_queued = list(
+            session.execute(
+                select(IngestionJob)
+                .where(
+                    IngestionJob.status == "queued",
+                    func.coalesce(IngestionJob.last_dispatched_at, IngestionJob.created_at)
+                    < stale_cutoff,
+                )
+                .with_for_update(skip_locked=True)
+            )
+            .scalars()
+            .all()
+        )
+        for job in stale_queued:
+            if job.dispatch_count < settings.ingestion_max_dispatches:
+                job.dispatch_count += 1
+                job.last_dispatched_at = ts
+                to_dispatch.append(job.id)
+                redispatched_stale_queued += 1
+            else:
+                doc = session.execute(
+                    select(Document).where(Document.id == job.document_id).with_for_update()
+                ).scalar_one_or_none()
+                err_msg = (
+                    f"Job remained queued past {settings.ingestion_max_dispatches} "
+                    "dispatch attempts"
+                )
+                job.status = "failed"
+                job.error_code = "DISPATCH_TIMEOUT"
+                job.error_message = err_msg
+                job.finished_at = ts
+                if doc is not None:
+                    _apply_document_failure_state(doc, err_msg)
+                failed_dispatch_timeout += 1
+        session.commit()
+
+    # Dispatch after DB commits so workers always see the updated queued state.
+    for job_id in to_dispatch:
+        try:
+            task_id = dispatch_fn(job_id, 0)
+            if task_id is not None:
+                with session_factory() as session:
+                    session.execute(
+                        update(IngestionJob)
+                        .where(IngestionJob.id == job_id, IngestionJob.status == "queued")
+                        .values(celery_task_id=task_id)
+                    )
+                    session.commit()
+        except Exception as exc:
+            logger.warning(
+                "Reaper failed to dispatch job; will retry on next sweep",
+                extra={"job_id": str(job_id), "error": repr(exc)},
+            )
+
+    return ReaperReport(
+        requeued_expired=requeued_expired,
+        failed_crash_limit=failed_crash_limit,
+        redispatched_stale_queued=redispatched_stale_queued,
+        failed_dispatch_timeout=failed_dispatch_timeout,
+    )

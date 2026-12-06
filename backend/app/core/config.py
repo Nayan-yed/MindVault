@@ -36,6 +36,19 @@ class Settings(BaseSettings):
     # Upper bound for the readiness probe's database round trip.
     db_ready_timeout_seconds: float = Field(default=2.0, gt=0)
 
+    # --- Queue broker (Valkey / Redis-compatible) & ingestion jobs ---
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    redis_ready_timeout_seconds: float = Field(default=2.0, gt=0)
+    ingestion_max_attempts: int = Field(default=3, ge=1)
+    ingestion_lease_seconds: int = Field(default=300, ge=1)
+    # Time a queued job may wait before the reaper re-dispatches it. Kept generous
+    # by default so jobs waiting behind a busy worker are not re-dispatched early.
+    ingestion_stale_queued_seconds: int = Field(default=180, ge=1)
+    ingestion_max_dispatches: int = Field(default=5, ge=1)
+    ingestion_reaper_interval_seconds: int = Field(default=30, ge=1)
+    ingestion_retry_base_delay_seconds: int = Field(default=5, ge=0)
+    ingestion_retry_max_delay_seconds: int = Field(default=60, ge=1)
+
     # --- Authentication ---
     # Required with NO default: startup fails immediately if unset or weak.
     jwt_secret: SecretStr

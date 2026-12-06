@@ -46,6 +46,7 @@ jobs:
             echo "MINDVAULT_JWT_SECRET=${JWT_SECRET}"
             echo "MINDVAULT_DATABASE_URL=${DB_URL}"
             echo "MINDVAULT_TEST_DATABASE_URL=${TEST_DB_URL}"
+            echo "MINDVAULT_REDIS_URL=redis://127.0.0.1:6379/0"
           } >> "$GITHUB_ENV"
 
       - name: Start PostgreSQL (pgvector:pg17) with generated password
@@ -66,6 +67,23 @@ jobs:
             sleep 1
           done
           echo "PostgreSQL failed to become ready in time."
+          exit 1
+
+      - name: Start Valkey (8.1.3-alpine)
+        run: |
+          docker run -d \
+            --name mindvault-ci-valkey \
+            -p 127.0.0.1:6379:6379 \
+            valkey/valkey:8.1.3-alpine
+
+          for i in $(seq 1 20); do
+            if docker exec mindvault-ci-valkey valkey-cli ping >/dev/null 2>&1; then
+              echo "Valkey is ready."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Valkey failed to become ready in time."
           exit 1
 
       - name: Install backend dependencies
@@ -92,9 +110,11 @@ jobs:
         working-directory: backend
         run: uv run pytest -v
 
-      - name: Stop PostgreSQL container
+      - name: Stop PostgreSQL and Valkey containers
         if: always()
-        run: docker rm -f mindvault-ci-pg || true
+        run: |
+          docker rm -f mindvault-ci-pg || true
+          docker rm -f mindvault-ci-valkey || true
 
   frontend:
     name: Frontend (ESLint, TypeScript, Next.js build)

@@ -4,6 +4,7 @@
 name: mindvault
 
 x-database-url: &database-url "postgresql+psycopg://${POSTGRES_USER:-mindvault}:${POSTGRES_PASSWORD:-mindvault}@postgres:5432/${POSTGRES_DB:-mindvault}"
+x-redis-url: &redis-url "redis://valkey:6379/0"
 
 services:
   postgres:
@@ -24,7 +25,18 @@ services:
       retries: 10
     restart: unless-stopped
 
-  # One-shot job: apply Alembic migrations, then exit. The api waits for it.
+  valkey:
+    image: valkey/valkey:8.1.3-alpine
+    ports:
+      - "127.0.0.1:${VALKEY_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # One-shot job: apply Alembic migrations, then exit. The api and workers wait for it.
   migrate:
     image: mindvault-api:local
     build:
@@ -43,6 +55,7 @@ services:
       context: ./backend
     environment:
       MINDVAULT_DATABASE_URL: *database-url
+      MINDVAULT_REDIS_URL: *redis-url
       MINDVAULT_ENVIRONMENT: ${MINDVAULT_ENVIRONMENT:-development}
       MINDVAULT_LOG_LEVEL: ${MINDVAULT_LOG_LEVEL:-INFO}
       MINDVAULT_LOG_FORMAT: json
@@ -57,6 +70,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
     healthcheck:
       test:
         - CMD
@@ -67,6 +82,70 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    image: mindvault-api:local
+    command:
+      [
+        "celery",
+        "-A",
+        "app.workers.celery_app:celery_app",
+        "worker",
+        "--loglevel=info",
+        "--concurrency=2",
+        "--max-tasks-per-child=100",
+      ]
+    environment:
+      MINDVAULT_DATABASE_URL: *database-url
+      MINDVAULT_REDIS_URL: *redis-url
+      MINDVAULT_ENVIRONMENT: ${MINDVAULT_ENVIRONMENT:-development}
+      MINDVAULT_LOG_LEVEL: ${MINDVAULT_LOG_LEVEL:-INFO}
+      MINDVAULT_LOG_FORMAT: json
+      MINDVAULT_JWT_SECRET: ${MINDVAULT_JWT_SECRET:?Set MINDVAULT_JWT_SECRET (>=32 chars) in .env}
+      MINDVAULT_UPLOAD_DIR: /data/uploads
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "celery -A app.workers.celery_app:celery_app inspect ping -d celery@$$HOSTNAME --timeout 5",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  beat:
+    image: mindvault-api:local
+    command:
+      [
+        "celery",
+        "-A",
+        "app.workers.celery_app:celery_app",
+        "beat",
+        "--loglevel=info",
+        "--schedule=/tmp/celerybeat-schedule",
+      ]
+    environment:
+      MINDVAULT_DATABASE_URL: *database-url
+      MINDVAULT_REDIS_URL: *redis-url
+      MINDVAULT_ENVIRONMENT: ${MINDVAULT_ENVIRONMENT:-development}
+      MINDVAULT_LOG_LEVEL: ${MINDVAULT_LOG_LEVEL:-INFO}
+      MINDVAULT_LOG_FORMAT: json
+      MINDVAULT_JWT_SECRET: ${MINDVAULT_JWT_SECRET:?Set MINDVAULT_JWT_SECRET (>=32 chars) in .env}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
     restart: unless-stopped
 
   web:

@@ -13,6 +13,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Request, Response, status
 from pydantic import BaseModel
+from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -41,6 +42,23 @@ async def _check_database(engine: AsyncEngine, timeout_seconds: float) -> bool:
         return False
 
 
+async def _check_redis(redis_url: str, timeout_seconds: float) -> bool:
+    client = Redis.from_url(
+        redis_url,
+        socket_connect_timeout=timeout_seconds,
+        socket_timeout=timeout_seconds,
+    )
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            pong = await client.ping()
+            return bool(pong)
+    except Exception as exc:
+        logger.warning("Readiness check failed: redis unreachable", extra={"error": repr(exc)})
+        return False
+    finally:
+        await client.aclose()
+
+
 @router.get("/live", response_model=LiveResponse)
 async def live() -> LiveResponse:
     return LiveResponse(status="ok")
@@ -53,12 +71,19 @@ async def live() -> LiveResponse:
 )
 async def ready(request: Request, response: Response) -> ReadyResponse:
     engine: AsyncEngine = request.app.state.engine
-    timeout: float = request.app.state.settings.db_ready_timeout_seconds
+    settings = request.app.state.settings
 
-    db_ok = await _check_database(engine, timeout)
-    if not db_ok:
+    db_ok, redis_ok = await asyncio.gather(
+        _check_database(engine, settings.db_ready_timeout_seconds),
+        _check_redis(settings.redis_url, settings.redis_ready_timeout_seconds),
+    )
+    all_ok = db_ok and redis_ok
+    if not all_ok:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return ReadyResponse(
-        status="ok" if db_ok else "unavailable",
-        checks={"database": "ok" if db_ok else "error"},
+        status="ok" if all_ok else "unavailable",
+        checks={
+            "database": "ok" if db_ok else "error",
+            "redis": "ok" if redis_ok else "error",
+        },
     )

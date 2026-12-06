@@ -28,8 +28,22 @@ from app.main import create_app
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_TEST_DATABASE_URL = "postgresql+psycopg://mindvault:mindvault@localhost:5433/mindvault_test"
+DEFAULT_TEST_REDIS_URL = "redis://127.0.0.1:6379/1"
 TEST_JWT_SECRET = "test-only-jwt-secret-value-at-least-32-characters-long"
 TEST_ORIGIN = "http://localhost:3000"
+
+
+def resolve_test_redis_url() -> str:
+    explicit = os.environ.get("MINDVAULT_TEST_REDIS_URL")
+    if explicit:
+        return explicit
+    base = os.environ.get("MINDVAULT_REDIS_URL")
+    if not base:
+        return DEFAULT_TEST_REDIS_URL
+    # Isolate pytest from dev worker queue on DB 0 by using Redis DB 1.
+    if base.rstrip("/").endswith("/0"):
+        return base.rstrip("/")[:-2] + "/1"
+    return base
 
 
 def pytest_asyncio_loop_factories(
@@ -104,6 +118,7 @@ def make_settings(**overrides: object) -> Settings:
         "environment": "test",
         "log_format": "console",
         "database_url": resolve_test_database_url(),
+        "redis_url": resolve_test_redis_url(),
         "jwt_secret": TEST_JWT_SECRET,
         "cookie_secure": False,
         "allowed_origins": [TEST_ORIGIN],
@@ -152,7 +167,7 @@ async def db_session(
     async with db_engine.begin() as conn:
         await conn.execute(
             text(
-                "TRUNCATE TABLE collection_documents, documents, collections, "
+                "TRUNCATE TABLE ingestion_jobs, collection_documents, documents, collections, "
                 "refresh_tokens, users RESTART IDENTITY CASCADE"
             )
         )
@@ -201,6 +216,22 @@ async def client_without_db() -> AsyncIterator[httpx.AsyncClient]:
     settings = make_settings(
         database_url="postgresql+psycopg://nobody:nothing@127.0.0.1:1/none",
         db_ready_timeout_seconds=2.0,
+    )
+    async for c in _client_for(create_app(settings)):
+        yield c
+
+
+@pytest.fixture
+async def client_without_redis(
+    test_database_url: str,
+    tmp_path: Path,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Client whose Redis/Valkey URL points at a closed port."""
+    settings = make_settings(
+        database_url=test_database_url,
+        redis_url="redis://127.0.0.1:1/0",
+        redis_ready_timeout_seconds=1.0,
+        upload_dir=tmp_path / "uploads",
     )
     async for c in _client_for(create_app(settings)):
         yield c
