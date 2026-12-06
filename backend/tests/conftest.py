@@ -167,8 +167,8 @@ async def db_session(
     async with db_engine.begin() as conn:
         await conn.execute(
             text(
-                "TRUNCATE TABLE ingestion_jobs, collection_documents, documents, collections, "
-                "refresh_tokens, users RESTART IDENTITY CASCADE"
+                "TRUNCATE TABLE chunks, ingestion_jobs, collection_documents, documents, "
+                "collections, refresh_tokens, users RESTART IDENTITY CASCADE"
             )
         )
 
