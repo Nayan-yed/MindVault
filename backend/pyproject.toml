@@ -9,13 +9,18 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic==1.20.1",
     "argon2-cffi==25.1.0",
+    "beautifulsoup4>=4.15.0",
     "celery>=5.7.0",
     "email-validator==2.4.0",
     "fastapi==0.165.1",
+    "lxml>=6.2.1",
+    "markdown-it-py>=4.3.0",
     "packaging>=26.4",
     "psycopg[binary]==3.3.9",
     "pydantic-settings==2.16.4",
     "pyjwt==2.15.1",
+    "pypdfium2>=5.15.2",
+    "python-docx>=1.2.0",
     "python-multipart==0.0.34",
     "redis>=8.2.0",
     "sqlalchemy[asyncio]==2.1.9",
@@ -66,6 +71,10 @@ strict = true
 plugins = ["pydantic.mypy"]
 mypy_path = "."
 packages = ["app", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["pypdfium2", "pypdfium2.*"]
+ignore_missing_imports = true
 
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]

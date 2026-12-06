@@ -445,7 +445,29 @@ def fail_job_permanently(
     return "failed"
 
 
-def verify_stored_document(upload_dir: Path, storage_key: str, expected_sha256: str) -> None:
+def advance_job_stage(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    stage: str,
+) -> bool:
+    """Advance ``ingestion_jobs.stage`` only if the caller still holds ``lease_token``."""
+    row = session.execute(
+        update(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .values(stage=stage)
+        .returning(IngestionJob.id)
+    ).first()
+    session.commit()
+    return row is not None
+
+
+def verify_stored_document(upload_dir: Path, storage_key: str, expected_sha256: str) -> Path:
     """Verify the uploaded file exists on disk and matches its recorded SHA-256."""
     base = upload_dir.resolve()
     target = (base / storage_key).resolve()
@@ -477,6 +499,7 @@ def verify_stored_document(upload_dir: Path, storage_key: str, expected_sha256: 
             "CHECKSUM_MISMATCH",
             "Stored file checksum does not match document metadata",
         )
+    return target
 
 
 ProcessFn = Callable[[Document, ClaimedJob], None]
@@ -518,7 +541,36 @@ def execute_ingestion_job(
         if process_fn is not None:
             process_fn(doc, claimed)
         else:
-            verify_stored_document(settings.upload_dir, doc.storage_key, doc.sha256)
+            from app.ingestion.cleaner import clean_extracted_document
+            from app.ingestion.extractors.registry import extract_document
+
+            file_path = verify_stored_document(settings.upload_dir, doc.storage_key, doc.sha256)
+
+            with session_factory() as session:
+                if not advance_job_stage(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    stage="extracting",
+                ):
+                    return "lease_lost"
+            extracted = extract_document(file_path, doc.mime_type, settings)
+
+            with session_factory() as session:
+                if not advance_job_stage(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    stage="cleaning",
+                ):
+                    return "lease_lost"
+            cleaned = clean_extracted_document(extracted)
+            if not cleaned.canonical_text.strip():
+                raise PermanentIngestionError(
+                    "NO_EXTRACTABLE_TEXT",
+                    "No extractable text found "
+                    "(scanned or image-only PDFs are not OCR'd in Phase 2)",
+                )
     except TransientIngestionError as exc:
         if claimed.attempt_count < claimed.max_attempts:
             with session_factory() as session:

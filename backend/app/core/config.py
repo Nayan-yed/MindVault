@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     ingestion_retry_base_delay_seconds: int = Field(default=5, ge=0)
     ingestion_retry_max_delay_seconds: int = Field(default=60, ge=1)
 
+    # --- Extraction safety limits ---
+    max_pdf_pages: int = Field(default=500, ge=1)
+    max_extracted_text_chars: int = Field(default=5_000_000, ge=1)
+    max_docx_uncompressed_bytes: int = Field(default=100_000_000, ge=1)
+
     # --- Authentication ---
     # Required with NO default: startup fails immediately if unset or weak.
     jwt_secret: SecretStr
