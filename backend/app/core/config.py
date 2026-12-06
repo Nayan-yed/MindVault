@@ -54,6 +54,11 @@ class Settings(BaseSettings):
     max_extracted_text_chars: int = Field(default=5_000_000, ge=1)
     max_docx_uncompressed_bytes: int = Field(default=100_000_000, ge=1)
 
+    # --- Chunking (real BAAI/bge-small-en-v1.5 tokenizer; hard cap 512) ---
+    chunk_target_tokens: int = Field(default=420, ge=16, le=512)
+    chunk_max_tokens: int = Field(default=512, ge=16, le=512)
+    chunk_overlap_tokens: int = Field(default=64, ge=0, le=256)
+
     # --- Authentication ---
     # Required with NO default: startup fails immediately if unset or weak.
     jwt_secret: SecretStr

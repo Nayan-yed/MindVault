@@ -24,7 +24,12 @@ from app.core.errors import AppError
 from app.db.session import get_db_session
 from app.models.user import User
 from app.schemas.document import DocumentListResponse, DocumentRenameRequest, DocumentResponse
-from app.schemas.ingestion import IngestionJobListResponse, IngestionJobResponse
+from app.schemas.ingestion import (
+    ChunkListResponse,
+    ChunkResponse,
+    IngestionJobListResponse,
+    IngestionJobResponse,
+)
 from app.services.document_service import (
     build_content_disposition,
     delete_document,
@@ -36,6 +41,7 @@ from app.services.document_service import (
 from app.services.ingestion_service import (
     JobDispatcher,
     create_ingestion_job,
+    list_document_chunks,
     list_document_jobs,
     record_job_dispatched,
 )
@@ -208,3 +214,28 @@ async def list_jobs_for_document(
         limit=limit,
     )
     return IngestionJobListResponse(items=[IngestionJobResponse.model_validate(j) for j in jobs])
+
+
+@router.get("/{document_id}/chunks", response_model=ChunkListResponse)
+async def list_chunks_for_document(
+    document_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ChunkListResponse:
+    chunks, total, active_version, job = await list_document_chunks(
+        session,
+        user_id=current_user.id,
+        document_id=document_id,
+        limit=limit,
+        offset=offset,
+    )
+    return ChunkListResponse(
+        items=[ChunkResponse.model_validate(c) for c in chunks],
+        total=total,
+        active_version=active_version,
+        extractor_name=job.extractor_name if job is not None else None,
+        extractor_version=job.extractor_version if job is not None else None,
+        cleaner_version=job.cleaner_version if job is not None else None,
+    )

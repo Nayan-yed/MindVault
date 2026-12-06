@@ -92,10 +92,10 @@ async def test_upload_enqueues_job_and_lists_with_cross_user_404_isolation(
     finally:
         sync_engine.dispose()  # type: ignore[attr-defined]
 
-    # Job succeeded, but document MUST NOT be marked "ready" in Milestone 2.2.
+    # Job succeeded and chunks were persisted -> document is now ready at active_version=1.
     doc_after = (await client.get(f"/api/v1/documents/{doc_id}")).json()
-    assert doc_after["status"] == "uploaded"
-    assert doc_after["active_version"] is None
+    assert doc_after["status"] == "ready"
+    assert doc_after["active_version"] == 1
 
     jobs_after = (await client.get(f"/api/v1/documents/{doc_id}/jobs")).json()["items"]
     assert jobs_after[0]["status"] == "succeeded"

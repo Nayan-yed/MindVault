@@ -20,6 +20,9 @@ class IngestionJobResponse(BaseModel):
     last_dispatched_at: datetime | None
     error_code: str | None
     error_message: str | None
+    extractor_name: str | None = None
+    extractor_version: str | None = None
+    cleaner_version: str | None = None
     started_at: datetime | None
     finished_at: datetime | None
     created_at: datetime
@@ -28,3 +31,29 @@ class IngestionJobResponse(BaseModel):
 
 class IngestionJobListResponse(BaseModel):
     items: list[IngestionJobResponse]
+
+
+class ChunkResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    document_id: uuid.UUID
+    version: int
+    chunk_index: int
+    content: str
+    token_count: int
+    char_start: int
+    char_end: int
+    page_start: int | None
+    page_end: int | None
+    section_path: list[str]
+    created_at: datetime
+
+
+class ChunkListResponse(BaseModel):
+    items: list[ChunkResponse]
+    total: int
+    active_version: int | None
+    extractor_name: str | None = None
+    extractor_version: str | None = None
+    cleaner_version: str | None = None
