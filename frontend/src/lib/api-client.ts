@@ -13,10 +13,12 @@
 
 import type {
   ApiErrorEnvelope,
+  ChunkListResponse,
   CollectionItem,
   CollectionListResponse,
   DocumentItem,
   DocumentListResponse,
+  IngestionJobItem,
   User,
 } from "@/lib/types";
 
@@ -475,6 +477,23 @@ export async function downloadDocumentFile(doc: DocumentItem): Promise<void> {
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
+}
+
+export async function reprocessDocument(documentId: string): Promise<IngestionJobItem> {
+  return apiJson<IngestionJobItem>(`/api/v1/documents/${documentId}/reprocess`, {
+    method: "POST",
+  });
+}
+
+export async function listDocumentChunks(
+  documentId: string,
+  limit = 20,
+  offset = 0,
+): Promise<ChunkListResponse> {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  return apiJson<ChunkListResponse>(
+    `/api/v1/documents/${documentId}/chunks?${params.toString()}`,
+  );
 }
 
 // --- Collections API ---

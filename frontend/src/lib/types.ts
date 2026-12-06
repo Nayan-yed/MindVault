@@ -20,8 +20,59 @@ export interface DocumentItem {
   source_type: string;
   status: string;
   active_version: number | null;
+  error_message: string | null;
+  latest_job_status: string | null;
+  latest_job_stage: string | null;
+  latest_job_error_code: string | null;
+  latest_job_error_message: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface IngestionJobItem {
+  id: string;
+  document_id: string;
+  version: number;
+  status: string;
+  stage: string;
+  attempt_count: number;
+  max_attempts: number;
+  dispatch_count: number;
+  last_dispatched_at: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  extractor_name: string | null;
+  extractor_version: string | null;
+  cleaner_version: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChunkItem {
+  id: string;
+  document_id: string;
+  version: number;
+  chunk_index: number;
+  content: string;
+  token_count: number;
+  char_start: number;
+  char_end: number;
+  page_start: number | null;
+  page_end: number | null;
+  section_path: string[];
+  created_at: string;
+}
+
+export interface ChunkListResponse {
+  items: ChunkItem[];
+  total: number;
+  version: number | null;
+  active_version: number | null;
+  extractor_name: string | null;
+  extractor_version: string | null;
+  cleaner_version: string | null;
 }
 
 export interface DocumentListResponse {
