@@ -31,6 +31,8 @@ celery_app = Celery(
     include=["app.workers.tasks"],
 )
 
+_REAPER_INTERVAL = _reaper_interval_seconds()
+
 celery_app.conf.update(
     task_serializer="json",
     accept_content=["json"],
@@ -47,7 +49,9 @@ celery_app.conf.update(
     beat_schedule={
         "reap-stale-ingestion-jobs": {
             "task": "app.workers.tasks.reap_stale_ingestion_jobs",
-            "schedule": _reaper_interval_seconds(),
+            "schedule": _REAPER_INTERVAL,
+            # Discard queued reaper copies if worker was down longer than one interval.
+            "options": {"expires": max(1.0, _REAPER_INTERVAL - 1.0)},
         }
     },
 )
