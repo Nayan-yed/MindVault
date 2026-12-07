@@ -434,7 +434,8 @@ def test_failed_reprocess_and_embedding_timeout_keep_old_version_and_embeddings(
             chunk_max_tokens=120,
             chunk_overlap_tokens=16,
             embedding_batch_size=2,
-            max_embedding_seconds=1,
+            max_embedding_seconds=30,
+            max_embedding_total_seconds=1,
         )
         user_id, doc_id, job_v1_id = _seed_user_doc_and_job(
             session_factory,
@@ -618,7 +619,7 @@ def test_reaper_terminal_failures_delete_staged_chunks_and_embeddings(
         with session_factory() as session:
             claimed = claim_job(session, job_id=job1_id, worker_id="dead-worker", lease_seconds=5)
             assert claimed is not None
-            status_stage, staged = stage_chunks_for_embedding(
+            staging = stage_chunks_for_embedding(
                 session,
                 job_id=claimed.id,
                 lease_token=claimed.lease_token,
@@ -637,7 +638,8 @@ def test_reaper_terminal_failures_delete_staged_chunks_and_embeddings(
                 model_name=fake.model_name,
                 lease_seconds=5,
             )
-            assert status_stage == "staged"
+            assert staging.status == "staged"
+            staged = staging.pending
             session.add(
                 ChunkEmbedding(
                     chunk_id=staged[0].id,
@@ -819,6 +821,18 @@ def test_backfill_idempotent_skips_active_job_and_handles_swap_race(
                 )
                 swap_session.commit()
 
+        # Dry-run scans missing chunks without writing any embeddings.
+        dry_report = backfill_missing_embeddings(
+            session_factory,
+            settings,
+            dry_run=True,
+        )
+        assert dry_report.dry_run is True
+        assert dry_report.scanned_documents == 3
+        assert dry_report.missing_chunks == 6
+        assert dry_report.embedded_chunks == 0
+        assert dry_report.skipped_active_job == 1
+
         report1 = backfill_missing_embeddings(
             session_factory,
             settings,
@@ -915,3 +929,236 @@ async def test_document_api_exposes_indexing_counts_and_is_indexed(
     assert item["chunk_count"] == body["chunk_count"]
     assert item["indexed_chunk_count"] == body["indexed_chunk_count"]
     assert item["is_indexed"] is True
+
+    # /jobs exposes embedded_chunks, total_chunks, and continuation_count.
+    jobs_after = await client.get(f"/api/v1/documents/{doc_id}/jobs")
+    assert jobs_after.status_code == 200
+    job_item = jobs_after.json()["items"][0]
+    assert job_item["status"] == "succeeded"
+    assert job_item["total_chunks"] == body["chunk_count"]
+    assert job_item["embedded_chunks"] == body["chunk_count"]
+    assert job_item["continuation_count"] == 0
+
+
+def test_resumable_continuation_preserves_attempts_progress_and_avoids_reaper_interference(
+    test_database_url: str,
+    tmp_path: Path,
+    sync_clean_db: None,
+) -> None:
+    """Per-task budget releases lease for continuation: resumes, attempts unchanged, reaper safe."""
+    engine, session_factory = _sync_session_factory(test_database_url)
+    try:
+        settings = make_settings(
+            database_url=test_database_url,
+            upload_dir=tmp_path / "uploads",
+            chunk_target_tokens=80,
+            chunk_max_tokens=120,
+            chunk_overlap_tokens=16,
+            embedding_batch_size=2,
+            max_embedding_seconds=1,
+            max_embedding_total_seconds=60,
+            max_embedding_continuations=10,
+            ingestion_stale_queued_seconds=180,
+        )
+        _, doc_id, job_id = _seed_user_doc_and_job(
+            session_factory,
+            settings.upload_dir,
+            text_body=_make_multichunk_text(14),
+        )
+
+        inner = DeterministicFakeEmbedder()
+        embedded_texts_all_slices: list[str] = []
+
+        class SlowContinuationEmbedder:
+            model_name = inner.model_name
+            dimensions = inner.dimensions
+
+            def embed_passages(self, texts: Sequence[str]) -> list[list[float]]:
+                time.sleep(0.55)
+                embedded_texts_all_slices.extend(texts)
+                return inner.embed_passages(texts)
+
+            def embed_query(self, text: str) -> list[float]:
+                return inner.embed_query(text)
+
+        dispatched_ids: list[uuid.UUID] = []
+
+        def _dispatch(jid: uuid.UUID, _countdown: int) -> str:
+            dispatched_ids.append(jid)
+            return f"cont-task-{len(dispatched_ids)}"
+
+        # Slice 1: hits max_embedding_seconds=1 after 2 batches -> releases for continuation.
+        res1 = execute_ingestion_job(
+            session_factory,
+            settings,
+            job_id=job_id,
+            worker_id="cont-worker:1",
+            dispatch_fn=_dispatch,
+            embedder=SlowContinuationEmbedder(),
+        )
+        assert res1 == "continued"
+        assert dispatched_ids == [job_id]
+
+        with session_factory() as session:
+            job = session.get(IngestionJob, job_id)
+            assert job is not None
+            assert job.status == "queued"
+            assert job.continuation_count == 1
+            # attempt_count was decremented back to 0 so the next claim lands at 1.
+            assert job.attempt_count == 0
+            assert job.total_chunks is not None and job.total_chunks >= 6
+            assert 0 < job.embedded_chunks < job.total_chunks
+            total_expected = job.total_chunks
+
+        # Reaper running between continuation slices must NOT interfere.
+        reap_rep = reap_stale_jobs(session_factory, settings, dispatch_fn=_dispatch)
+        assert reap_rep.requeued_expired == 0
+        assert reap_rep.redispatched_stale_queued == 0
+        assert reap_rep.failed_crash_limit == 0
+        assert reap_rep.failed_dispatch_timeout == 0
+
+        # Run remaining continuation slices until succeeded.
+        status_final = res1
+        slices = 1
+        while status_final == "continued":
+            slices += 1
+            assert slices <= 10
+            status_final = execute_ingestion_job(
+                session_factory,
+                settings,
+                job_id=job_id,
+                worker_id=f"cont-worker:{slices}",
+                dispatch_fn=_dispatch,
+                embedder=SlowContinuationEmbedder(),
+            )
+        assert status_final == "succeeded"
+
+        # Every chunk was embedded exactly ONCE across all continuations (no duplicates).
+        assert len(embedded_texts_all_slices) == total_expected
+
+        with session_factory() as session:
+            job = session.get(IngestionJob, job_id)
+            doc = session.get(Document, doc_id)
+            assert job is not None and doc is not None
+            assert job.status == "succeeded"
+            # Attempts unchanged (still 1 despite multiple continuations).
+            assert job.attempt_count == 1
+            assert job.continuation_count >= 1
+            assert job.embedded_chunks == total_expected
+            assert job.total_chunks == total_expected
+            assert doc.status == "ready"
+            assert doc.active_version == 1
+            emb_count = session.execute(
+                select(func.count(ChunkEmbedding.chunk_id))
+                .join(Chunk, Chunk.id == ChunkEmbedding.chunk_id)
+                .where(Chunk.document_id == doc_id, Chunk.version == 1)
+            ).scalar_one()
+            assert emb_count == total_expected
+    finally:
+        engine.dispose()  # type: ignore[attr-defined]
+
+
+def test_continuation_cap_fails_permanently_keeping_old_version_intact(
+    test_database_url: str,
+    tmp_path: Path,
+    sync_clean_db: None,
+) -> None:
+    """Exceeding max_embedding_continuations fails permanently and keeps old version intact."""
+    engine, session_factory = _sync_session_factory(test_database_url)
+    try:
+        settings = make_settings(
+            database_url=test_database_url,
+            upload_dir=tmp_path / "uploads",
+            chunk_target_tokens=80,
+            chunk_max_tokens=120,
+            chunk_overlap_tokens=16,
+            embedding_batch_size=2,
+            max_embedding_seconds=1,
+            max_embedding_total_seconds=60,
+            max_embedding_continuations=0,
+        )
+        fake = DeterministicFakeEmbedder()
+        user_id, doc_id, job_v1_id = _seed_user_doc_and_job(
+            session_factory,
+            settings.upload_dir,
+            text_body=_make_multichunk_text(12),
+        )
+        # v1 succeeds quickly with fake embedder.
+        assert (
+            execute_ingestion_job(
+                session_factory,
+                settings,
+                job_id=job_v1_id,
+                worker_id="w1",
+                dispatch_fn=lambda _j, _c: None,
+                embedder=fake,
+            )
+            == "succeeded"
+        )
+
+        with session_factory() as session:
+            v1_embs = session.execute(
+                select(func.count(ChunkEmbedding.chunk_id))
+                .join(Chunk, Chunk.id == ChunkEmbedding.chunk_id)
+                .where(Chunk.document_id == doc_id, Chunk.version == 1)
+            ).scalar_one()
+            assert v1_embs >= 5
+            job_v2 = IngestionJob(
+                document_id=doc_id,
+                user_id=user_id,
+                version=2,
+                status="queued",
+                stage="queued",
+                attempt_count=0,
+                max_attempts=3,
+                dispatch_count=1,
+                last_dispatched_at=datetime.now(UTC),
+            )
+            session.add(job_v2)
+            session.commit()
+            job_v2_id = job_v2.id
+
+        class SlowEmbedder:
+            model_name = fake.model_name
+            dimensions = fake.dimensions
+
+            def embed_passages(self, texts: Sequence[str]) -> list[list[float]]:
+                time.sleep(0.6)
+                return fake.embed_passages(texts)
+
+            def embed_query(self, text: str) -> list[float]:
+                return fake.embed_query(text)
+
+        res_v2 = execute_ingestion_job(
+            session_factory,
+            settings,
+            job_id=job_v2_id,
+            worker_id="w2",
+            dispatch_fn=lambda _j, _c: None,
+            embedder=SlowEmbedder(),
+        )
+        assert res_v2 == "failed"
+
+        with session_factory() as session:
+            j2 = session.get(IngestionJob, job_v2_id)
+            doc = session.get(Document, doc_id)
+            assert j2 is not None and j2.error_code == "EMBEDDING_TIMEOUT"
+            assert doc is not None and doc.active_version == 1 and doc.status == "ready"
+            assert (
+                session.execute(
+                    select(func.count(ChunkEmbedding.chunk_id))
+                    .join(Chunk, Chunk.id == ChunkEmbedding.chunk_id)
+                    .where(Chunk.document_id == doc_id, Chunk.version == 1)
+                ).scalar_one()
+                == v1_embs
+            )
+            assert (
+                session.execute(
+                    select(func.count(Chunk.id)).where(
+                        Chunk.document_id == doc_id, Chunk.version == 2
+                    )
+                ).scalar_one()
+                == 0
+            )
+    finally:
+        engine.dispose()  # type: ignore[attr-defined]
