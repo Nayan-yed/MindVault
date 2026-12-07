@@ -166,8 +166,8 @@ def _run_onnx(
     runs: int,
     batch_size: int,
 ) -> None:
-    import numpy as np  # type: ignore[import-not-found]
-    import onnxruntime as ort  # type: ignore[import-not-found]
+    import numpy as np
+    import onnxruntime as ort
     from tokenizers import Tokenizer
 
     data = json.loads(chunks_file.read_text(encoding="utf-8"))

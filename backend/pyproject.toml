@@ -15,7 +15,10 @@ dependencies = [
     "fastapi==0.165.1",
     "lxml>=6.2.1",
     "markdown-it-py>=4.3.0",
+    "numpy>=2.0.0",
+    "onnxruntime>=1.20.0",
     "packaging>=26.4",
+    "pgvector>=0.3.6",
     "psycopg[binary]==3.3.9",
     "pydantic-settings==2.16.4",
     "pyjwt==2.15.1",
@@ -74,7 +77,7 @@ mypy_path = "."
 packages = ["app", "tests"]
 
 [[tool.mypy.overrides]]
-module = ["pypdfium2", "pypdfium2.*"]
+module = ["pypdfium2", "pypdfium2.*", "onnxruntime", "onnxruntime.*", "pgvector", "pgvector.*"]
 ignore_missing_imports = true
 
 # ---------------------------------------------------------------- pytest

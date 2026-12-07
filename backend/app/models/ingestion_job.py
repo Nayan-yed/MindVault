@@ -41,7 +41,8 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="status_valid",
         ),
         CheckConstraint(
-            "stage IN ('queued', 'verifying', 'extracting', 'cleaning', 'chunking', 'completed')",
+            "stage IN ('queued', 'verifying', 'extracting', 'cleaning', 'chunking', 'embedding', "
+            "'completed')",
             name="stage_valid",
         ),
         CheckConstraint("attempt_count >= 0", name="attempt_count_non_negative"),
@@ -107,5 +108,6 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     extractor_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     extractor_version: Mapped[str | None] = mapped_column(Text, nullable=True)
     cleaner_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
