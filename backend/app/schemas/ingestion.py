@@ -23,6 +23,7 @@ class IngestionJobResponse(BaseModel):
     extractor_name: str | None = None
     extractor_version: str | None = None
     cleaner_version: str | None = None
+    embedding_model: str | None = None
     started_at: datetime | None
     finished_at: datetime | None
     created_at: datetime

@@ -43,6 +43,7 @@ from app.services.document_service import (
 from app.services.ingestion_service import (
     JobDispatcher,
     create_ingestion_job,
+    get_indexing_counts_for_documents,
     get_latest_jobs_for_documents,
     list_document_chunks,
     list_document_jobs,
@@ -54,18 +55,31 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 
-def _to_document_response(doc: Document, latest_job: IngestionJob | None) -> DocumentResponse:
-    base = DocumentResponse.model_validate(doc)
-    if latest_job is None:
-        return base
-    return base.model_copy(
-        update={
-            "latest_job_status": latest_job.status,
-            "latest_job_stage": latest_job.stage,
-            "latest_job_error_code": latest_job.error_code,
-            "latest_job_error_message": latest_job.error_message,
-        }
+def _to_document_response(
+    doc: Document,
+    latest_job: IngestionJob | None,
+    indexing_counts: tuple[int, int] = (0, 0),
+) -> DocumentResponse:
+    chunk_count, indexed_chunk_count = indexing_counts
+    is_indexed = (
+        doc.active_version is not None and chunk_count > 0 and indexed_chunk_count == chunk_count
     )
+    base = DocumentResponse.model_validate(doc)
+    updates: dict[str, object] = {
+        "chunk_count": chunk_count,
+        "indexed_chunk_count": indexed_chunk_count,
+        "is_indexed": is_indexed,
+    }
+    if latest_job is not None:
+        updates.update(
+            {
+                "latest_job_status": latest_job.status,
+                "latest_job_stage": latest_job.stage,
+                "latest_job_error_code": latest_job.error_code,
+                "latest_job_error_message": latest_job.error_message,
+            }
+        )
+    return base.model_copy(update=updates)
 
 
 def _get_storage(request: Request) -> FileStorage:
@@ -133,23 +147,34 @@ async def upload(
 
 @router.get("", response_model=DocumentListResponse)
 async def list_user_documents(
+    request: Request,
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     cursor: Annotated[str | None, Query()] = None,
 ) -> DocumentListResponse:
+    settings: Settings = request.app.state.settings
     rows, next_cursor = await list_documents(
         session,
         user_id=current_user.id,
         limit=limit,
         cursor=cursor,
     )
+    doc_ids = [r.id for r in rows]
     latest_jobs = await get_latest_jobs_for_documents(
         session,
-        document_ids=[r.id for r in rows],
+        document_ids=doc_ids,
+    )
+    indexing_counts = await get_indexing_counts_for_documents(
+        session,
+        document_ids=doc_ids,
+        model_name=settings.embedding_model_name,
     )
     return DocumentListResponse(
-        items=[_to_document_response(r, latest_jobs.get(r.id)) for r in rows],
+        items=[
+            _to_document_response(r, latest_jobs.get(r.id), indexing_counts.get(r.id, (0, 0)))
+            for r in rows
+        ],
         next_cursor=next_cursor,
     )
 
@@ -157,21 +182,34 @@ async def list_user_documents(
 @router.get("/{document_id}", response_model=DocumentResponse)
 async def read_document(
     document_id: uuid.UUID,
+    request: Request,
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> DocumentResponse:
+    settings: Settings = request.app.state.settings
     doc = await get_document(session, user_id=current_user.id, document_id=document_id)
     latest_jobs = await get_latest_jobs_for_documents(session, document_ids=[doc.id])
-    return _to_document_response(doc, latest_jobs.get(doc.id))
+    indexing_counts = await get_indexing_counts_for_documents(
+        session,
+        document_ids=[doc.id],
+        model_name=settings.embedding_model_name,
+    )
+    return _to_document_response(
+        doc,
+        latest_jobs.get(doc.id),
+        indexing_counts.get(doc.id, (0, 0)),
+    )
 
 
 @router.patch("/{document_id}", response_model=DocumentResponse)
 async def patch_document(
     document_id: uuid.UUID,
     payload: DocumentRenameRequest,
+    request: Request,
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> DocumentResponse:
+    settings: Settings = request.app.state.settings
     doc = await rename_document(
         session,
         user_id=current_user.id,
@@ -179,7 +217,16 @@ async def patch_document(
         title=payload.title,
     )
     latest_jobs = await get_latest_jobs_for_documents(session, document_ids=[doc.id])
-    return _to_document_response(doc, latest_jobs.get(doc.id))
+    indexing_counts = await get_indexing_counts_for_documents(
+        session,
+        document_ids=[doc.id],
+        model_name=settings.embedding_model_name,
+    )
+    return _to_document_response(
+        doc,
+        latest_jobs.get(doc.id),
+        indexing_counts.get(doc.id, (0, 0)),
+    )
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
