@@ -46,6 +46,8 @@ class BackfillReport:
     skipped_active_job: int
     skipped_version_changed: int
     skipped_lock_busy: int
+    missing_chunks: int = 0
+    dry_run: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,11 +210,15 @@ def backfill_missing_embeddings(
     embedder: Embedder | None = None,
     document_ids: Sequence[uuid.UUID] | None = None,
     batch_size: int | None = None,
+    dry_run: bool = False,
     pre_commit_hook: Callable[[uuid.UUID, int], None] | None = None,
 ) -> BackfillReport:
     """Embed active-version chunks lacking embeddings without re-extracting."""
-    active_embedder = embedder if embedder is not None else get_embedder(settings)
-    model_name = active_embedder.model_name
+    model_name = embedder.model_name if embedder is not None else settings.embedding_model_name
+    active_embedder: Embedder | None = None
+    if not dry_run:
+        active_embedder = embedder if embedder is not None else get_embedder(settings)
+        model_name = active_embedder.model_name
     effective_batch = batch_size or settings.embedding_batch_size
 
     with session_factory() as session:
@@ -223,6 +229,7 @@ def backfill_missing_embeddings(
         )
 
     embedded_chunks = 0
+    missing_chunks = 0
     skipped_active_job = 0
     skipped_version_changed = 0
     skipped_lock_busy = 0
@@ -243,6 +250,11 @@ def backfill_missing_embeddings(
         if not chunks:
             continue
 
+        missing_chunks += len(chunks)
+        if dry_run:
+            continue
+
+        assert active_embedder is not None  # noqa: S101
         for start in range(0, len(chunks), effective_batch):
             batch = chunks[start : start + effective_batch]
 
@@ -306,4 +318,6 @@ def backfill_missing_embeddings(
         skipped_active_job=skipped_active_job,
         skipped_version_changed=skipped_version_changed,
         skipped_lock_busy=skipped_lock_busy,
+        missing_chunks=missing_chunks,
+        dry_run=dry_run,
     )

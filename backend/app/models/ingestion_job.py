@@ -48,6 +48,12 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint("attempt_count >= 0", name="attempt_count_non_negative"),
         CheckConstraint("max_attempts >= 1", name="max_attempts_positive"),
         CheckConstraint("dispatch_count >= 0", name="dispatch_count_non_negative"),
+        CheckConstraint("continuation_count >= 0", name="continuation_count_non_negative"),
+        CheckConstraint("embedded_chunks >= 0", name="embedded_chunks_non_negative"),
+        CheckConstraint(
+            "total_chunks IS NULL OR total_chunks >= 0",
+            name="total_chunks_non_negative",
+        ),
         # At most one active (queued or running) ingestion job per document.
         Index(
             "uq_ingestion_jobs_document_active",
@@ -94,6 +100,16 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     dispatch_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
+    )
+    continuation_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    embedded_chunks: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    total_chunks: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    embedding_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     last_dispatched_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

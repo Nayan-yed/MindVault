@@ -17,6 +17,9 @@ class IngestionJobResponse(BaseModel):
     attempt_count: int
     max_attempts: int
     dispatch_count: int
+    continuation_count: int = 0
+    embedded_chunks: int = 0
+    total_chunks: int | None = None
     last_dispatched_at: datetime | None
     error_code: str | None
     error_message: str | None

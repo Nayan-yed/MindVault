@@ -59,8 +59,8 @@ def _worker_identity() -> str:
 
 @celery_app.task(
     name=RUN_INGESTION_TASK_NAME,
-    soft_time_limit=600,
-    time_limit=660,
+    soft_time_limit=480,
+    time_limit=540,
 )  # type: ignore[untyped-decorator]
 def run_ingestion_job(job_id: str) -> str:
     """Execute one ingestion job by UUID."""

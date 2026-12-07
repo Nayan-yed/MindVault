@@ -88,6 +88,8 @@ class ClaimedJob:
     version: int
     attempt_count: int
     max_attempts: int
+    continuation_count: int
+    embedding_started_at: datetime | None
     lease_token: uuid.UUID
     worker_id: str
 
@@ -403,6 +405,8 @@ def claim_job(
             IngestionJob.version,
             IngestionJob.attempt_count,
             IngestionJob.max_attempts,
+            IngestionJob.continuation_count,
+            IngestionJob.embedding_started_at,
             IngestionJob.lease_token,
             IngestionJob.worker_id,
         )
@@ -420,6 +424,8 @@ def claim_job(
         version=row.version,
         attempt_count=row.attempt_count,
         max_attempts=row.max_attempts,
+        continuation_count=row.continuation_count,
+        embedding_started_at=row.embedding_started_at,
         lease_token=row.lease_token,
         worker_id=row.worker_id,
     )
@@ -486,6 +492,48 @@ def release_lease_for_retry(
     return row is not None
 
 
+def release_lease_for_continuation(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    now: datetime | None = None,
+) -> bool:
+    """Release lease to ``queued`` for a resumable embedding continuation.
+
+    Uses the same fenced release path as transient retry, but:
+    * decrements ``attempt_count`` by 1 so the next claim leaves ``attempt_count``
+      unchanged (continuations do not consume ingestion attempts),
+    * increments ``continuation_count`` by 1, and
+    * resets ``dispatch_count`` to 0 for the fresh continuation slice.
+    """
+    ts = now or datetime.now(UTC)
+    row = session.execute(
+        update(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .values(
+            status="queued",
+            stage="embedding",
+            attempt_count=func.greatest(0, IngestionJob.attempt_count - 1),
+            continuation_count=IngestionJob.continuation_count + 1,
+            dispatch_count=0,
+            worker_id=None,
+            lease_token=None,
+            lease_expires_at=None,
+            error_code=None,
+            error_message=None,
+            last_dispatched_at=ts,
+        )
+        .returning(IngestionJob.id)
+    ).first()
+    session.commit()
+    return row is not None
+
+
 def _apply_document_failure_state(doc: Document, error_message: str) -> None:
     """Update document status on job failure while preserving any previous active version."""
     if doc.deleted_at is not None:
@@ -520,6 +568,15 @@ class StagedChunkForEmbedding:
     token_count: int
 
 
+@dataclass(frozen=True)
+class StagingResult:
+    status: Literal["staged", "cancelled", "lease_lost"]
+    pending: list[StagedChunkForEmbedding]
+    total_chunks: int
+    already_embedded: int
+    embedding_started_at: datetime | None
+
+
 def stage_chunks_for_embedding(
     session: Session,
     *,
@@ -529,7 +586,7 @@ def stage_chunks_for_embedding(
     model_name: str,
     lease_seconds: int,
     now: datetime | None = None,
-) -> tuple[Literal["staged", "cancelled", "lease_lost"], list[StagedChunkForEmbedding]]:
+) -> StagingResult:
     """Idempotently stage version chunks, prune stale tail chunks, and return unembedded ones.
 
     * Uses ``ON CONFLICT (document_id, version, chunk_index) DO UPDATE`` so retries
@@ -537,7 +594,8 @@ def stage_chunks_for_embedding(
     * Deletes any staged chunks of ``job.version`` with ``chunk_index >= len(chunks)``.
     * Skips chunks that already have a ``chunk_embeddings`` row for ``model_name``
       with a matching ``content_hash`` (safe resume without re-embedding).
-    * Advances stage to ``embedding`` and renews the lease in the same transaction.
+    * Advances stage to ``embedding``, records ``total_chunks``/``embedded_chunks``
+      and ``embedding_started_at``, and renews the lease in the same transaction.
     """
     from app.ingestion.chunker import DraftChunk
 
@@ -553,7 +611,7 @@ def stage_chunks_for_embedding(
     ).scalar_one_or_none()
     if job is None:
         session.rollback()
-        return "lease_lost", []
+        return StagingResult("lease_lost", [], 0, 0, None)
 
     doc = session.execute(
         select(Document).where(Document.id == job.document_id).with_for_update()
@@ -571,7 +629,7 @@ def stage_chunks_for_embedding(
             active_version=doc.active_version if doc is not None else None,
         )
         session.commit()
-        return "cancelled", []
+        return StagingResult("cancelled", [], 0, 0, None)
 
     upsert_values: list[dict[str, object]] = []
     for item in chunks:
@@ -649,10 +707,24 @@ def stage_chunks_for_embedding(
         if existing_hashes.get(row.id) != row.content_hash
     ]
 
+    total_chunks = len(staged_rows)
+    already_embedded = total_chunks - len(pending)
+    if job.embedding_started_at is None:
+        job.embedding_started_at = ts
+    embedding_started_at = job.embedding_started_at
+
     job.stage = "embedding"
+    job.total_chunks = total_chunks
+    job.embedded_chunks = already_embedded
     job.lease_expires_at = ts + timedelta(seconds=lease_seconds)
     session.commit()
-    return "staged", pending
+    return StagingResult(
+        status="staged",
+        pending=pending,
+        total_chunks=total_chunks,
+        already_embedded=already_embedded,
+        embedding_started_at=embedding_started_at,
+    )
 
 
 def commit_embedding_batch(
@@ -664,9 +736,11 @@ def commit_embedding_batch(
     model_name: str,
     batch_items: Sequence[tuple[StagedChunkForEmbedding, list[float]]],
     lease_seconds: int,
+    embedded_chunks: int,
+    total_chunks: int,
     now: datetime | None = None,
 ) -> Literal["committed", "lease_lost"]:
-    """Upsert one batch of embeddings and renew the job lease under ``lease_token`` fencing.
+    """Upsert one batch of embeddings, update progress, and renew lease under fencing.
 
     Called AFTER ONNX inference completes so no DB row lock is held during inference.
     """
@@ -707,6 +781,8 @@ def commit_embedding_batch(
         )
         session.execute(stmt)
 
+    job.embedded_chunks = embedded_chunks
+    job.total_chunks = total_chunks
     job.lease_expires_at = ts + timedelta(seconds=lease_seconds)
     session.commit()
     return "committed"
@@ -1116,7 +1192,7 @@ def execute_ingestion_job(
             raise PermanentIngestionError("MODEL_UNAVAILABLE", str(exc)) from exc
 
         with session_factory() as session:
-            stage_status, pending_chunks = stage_chunks_for_embedding(
+            staging = stage_chunks_for_embedding(
                 session,
                 job_id=claimed.id,
                 lease_token=claimed.lease_token,
@@ -1124,20 +1200,26 @@ def execute_ingestion_job(
                 model_name=active_embedder.model_name,
                 lease_seconds=settings.ingestion_lease_seconds,
             )
-        if stage_status != "staged":
-            return stage_status
+        if staging.status != "staged":
+            return staging.status
+
+        pending_chunks = staging.pending
+        total_chunks = staging.total_chunks
+        embedded_so_far = staging.already_embedded
+        embedding_started_at = staging.embedding_started_at or datetime.now(UTC)
 
         # Sort ascending by token_count to minimize padding inside each batch.
         pending_chunks.sort(key=lambda c: (c.token_count, c.chunk_index))
         batch_size = settings.embedding_batch_size
-        embed_started = time.monotonic()
+        task_embed_started = time.monotonic()
 
         for start in range(0, len(pending_chunks), batch_size):
-            if time.monotonic() - embed_started > settings.max_embedding_seconds:
+            total_elapsed = (datetime.now(UTC) - embedding_started_at).total_seconds()
+            if total_elapsed >= settings.max_embedding_total_seconds:
                 raise PermanentIngestionError(
                     "EMBEDDING_TIMEOUT",
-                    f"Embedding stage exceeded max_embedding_seconds "
-                    f"({settings.max_embedding_seconds}s)",
+                    f"Embedding exceeded max_embedding_total_seconds "
+                    f"({settings.max_embedding_total_seconds}s)",
                 )
 
             batch = pending_chunks[start : start + batch_size]
@@ -1156,13 +1238,7 @@ def execute_ingestion_job(
             except EmbeddingFailedError as exc:
                 raise TransientIngestionError("EMBEDDING_FAILED", str(exc)) from exc
 
-            if time.monotonic() - embed_started > settings.max_embedding_seconds:
-                raise PermanentIngestionError(
-                    "EMBEDDING_TIMEOUT",
-                    f"Embedding stage exceeded max_embedding_seconds "
-                    f"({settings.max_embedding_seconds}s)",
-                )
-
+            embedded_so_far += len(batch)
             try:
                 with session_factory() as session:
                     batch_status = commit_embedding_batch(
@@ -1173,6 +1249,8 @@ def execute_ingestion_job(
                         model_name=active_embedder.model_name,
                         batch_items=list(zip(batch, vectors, strict=True)),
                         lease_seconds=settings.ingestion_lease_seconds,
+                        embedded_chunks=embedded_so_far,
+                        total_chunks=total_chunks,
                     )
             except SQLAlchemyError as exc:
                 raise TransientIngestionError(
@@ -1182,6 +1260,48 @@ def execute_ingestion_job(
 
             if batch_status != "committed":
                 return batch_status
+
+            has_more_batches = (start + batch_size) < len(pending_chunks)
+            if has_more_batches:
+                total_elapsed = (datetime.now(UTC) - embedding_started_at).total_seconds()
+                if total_elapsed >= settings.max_embedding_total_seconds:
+                    raise PermanentIngestionError(
+                        "EMBEDDING_TIMEOUT",
+                        f"Embedding exceeded max_embedding_total_seconds "
+                        f"({settings.max_embedding_total_seconds}s)",
+                    )
+                if (time.monotonic() - task_embed_started) >= settings.max_embedding_seconds:
+                    if claimed.continuation_count >= settings.max_embedding_continuations:
+                        raise PermanentIngestionError(
+                            "EMBEDDING_TIMEOUT",
+                            f"Embedding exceeded max_embedding_continuations "
+                            f"({settings.max_embedding_continuations})",
+                        )
+                    with session_factory() as session:
+                        released = release_lease_for_continuation(
+                            session,
+                            job_id=claimed.id,
+                            lease_token=claimed.lease_token,
+                        )
+                    if not released:
+                        return "lease_lost"
+                    task_id = dispatch_fn(claimed.id, 0)
+                    if task_id is not None:
+                        with session_factory() as session:
+                            session.execute(
+                                update(IngestionJob)
+                                .where(
+                                    IngestionJob.id == claimed.id,
+                                    IngestionJob.status == "queued",
+                                )
+                                .values(
+                                    celery_task_id=task_id,
+                                    dispatch_count=IngestionJob.dispatch_count + 1,
+                                    last_dispatched_at=datetime.now(UTC),
+                                )
+                            )
+                            session.commit()
+                    return "continued"
 
         with session_factory() as session:
             return finalize_staged_version_swap(

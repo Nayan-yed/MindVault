@@ -63,13 +63,18 @@ class Settings(BaseSettings):
     embedding_backend: Literal["onnx", "fake"] = "onnx"
     embedding_model_name: str = "BAAI/bge-small-en-v1.5"
     embedding_model_dir: Path = Path("/app/models/bge-small-en-v1.5")
-    embedding_batch_size: int = Field(default=16, ge=1, le=128)
-    # Paired with Celery --concurrency=2 (2 workers x 2 intra-op threads = 4 threads).
-    embedding_intra_op_threads: int = Field(default=2, ge=1, le=32)
+    # Measured default (2.34 chunks/s at 671 MiB RSS vs 1,124 MiB for batch 16).
+    embedding_batch_size: int = Field(default=8, ge=1, le=128)
+    # Paired with Celery --concurrency=1 on 4-vCPU / 6.2 GB Docker host.
+    embedding_intra_op_threads: int = Field(default=4, ge=1, le=32)
     # Applied to search queries ONLY (never to stored document chunks).
     embedding_query_prefix: str = "Represent this sentence for searching relevant passages: "
-    # Hard wall-clock budget for the embedding stage of one ingestion job.
-    max_embedding_seconds: int = Field(default=480, ge=1)
+    # Per-task wall-clock budget before releasing lease and re-dispatching a continuation.
+    max_embedding_seconds: int = Field(default=300, ge=1)
+    # Total cumulative wall-clock budget across continuations -> permanent EMBEDDING_TIMEOUT.
+    max_embedding_total_seconds: int = Field(default=7_200, ge=1)
+    # Maximum number of continuations per job before permanent EMBEDDING_TIMEOUT.
+    max_embedding_continuations: int = Field(default=30, ge=0)
 
     # --- Storage cleanup (soft-deleted purge & orphan sweep) ---
     soft_delete_grace_seconds: int = Field(default=86_400, ge=0)

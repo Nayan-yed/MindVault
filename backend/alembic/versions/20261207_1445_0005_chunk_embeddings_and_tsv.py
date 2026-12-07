@@ -113,9 +113,54 @@ def upgrade() -> None:
         "'completed')",
     )
     op.add_column("ingestion_jobs", sa.Column("embedding_model", sa.Text(), nullable=True))
+    op.add_column(
+        "ingestion_jobs",
+        sa.Column(
+            "continuation_count",
+            sa.Integer(),
+            server_default=sa.text("0"),
+            nullable=False,
+        ),
+    )
+    op.add_column(
+        "ingestion_jobs",
+        sa.Column(
+            "embedded_chunks",
+            sa.Integer(),
+            server_default=sa.text("0"),
+            nullable=False,
+        ),
+    )
+    op.add_column("ingestion_jobs", sa.Column("total_chunks", sa.Integer(), nullable=True))
+    op.add_column(
+        "ingestion_jobs",
+        sa.Column("embedding_started_at", sa.DateTime(timezone=True), nullable=True),
+    )
+    op.create_check_constraint(
+        "continuation_count_non_negative",
+        "ingestion_jobs",
+        "continuation_count >= 0",
+    )
+    op.create_check_constraint(
+        "embedded_chunks_non_negative",
+        "ingestion_jobs",
+        "embedded_chunks >= 0",
+    )
+    op.create_check_constraint(
+        "total_chunks_non_negative",
+        "ingestion_jobs",
+        "total_chunks IS NULL OR total_chunks >= 0",
+    )
 
 
 def downgrade() -> None:
+    op.drop_constraint("total_chunks_non_negative", "ingestion_jobs", type_="check")
+    op.drop_constraint("embedded_chunks_non_negative", "ingestion_jobs", type_="check")
+    op.drop_constraint("continuation_count_non_negative", "ingestion_jobs", type_="check")
+    op.drop_column("ingestion_jobs", "embedding_started_at")
+    op.drop_column("ingestion_jobs", "total_chunks")
+    op.drop_column("ingestion_jobs", "embedded_chunks")
+    op.drop_column("ingestion_jobs", "continuation_count")
     op.drop_column("ingestion_jobs", "embedding_model")
     op.drop_constraint("stage_valid", "ingestion_jobs", type_="check")
     op.create_check_constraint(
