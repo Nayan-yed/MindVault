@@ -59,6 +59,18 @@ class Settings(BaseSettings):
     chunk_max_tokens: int = Field(default=512, ge=16, le=512)
     chunk_overlap_tokens: int = Field(default=64, ge=0, le=256)
 
+    # --- Embeddings (ONNX Runtime bge-small-en-v1.5; weights baked at build time) ---
+    embedding_backend: Literal["onnx", "fake"] = "onnx"
+    embedding_model_name: str = "BAAI/bge-small-en-v1.5"
+    embedding_model_dir: Path = Path("/app/models/bge-small-en-v1.5")
+    embedding_batch_size: int = Field(default=16, ge=1, le=128)
+    # Paired with Celery --concurrency=2 (2 workers x 2 intra-op threads = 4 threads).
+    embedding_intra_op_threads: int = Field(default=2, ge=1, le=32)
+    # Applied to search queries ONLY (never to stored document chunks).
+    embedding_query_prefix: str = "Represent this sentence for searching relevant passages: "
+    # Hard wall-clock budget for the embedding stage of one ingestion job.
+    max_embedding_seconds: int = Field(default=480, ge=1)
+
     # --- Storage cleanup (soft-deleted purge & orphan sweep) ---
     soft_delete_grace_seconds: int = Field(default=86_400, ge=0)
     orphan_file_min_age_seconds: int = Field(default=3_600, ge=0)

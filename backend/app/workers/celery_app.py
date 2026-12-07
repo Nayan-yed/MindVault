@@ -52,6 +52,11 @@ celery_app.conf.update(
     task_acks_late=True,
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
+    # Explicit Valkey/Redis visibility_timeout (1h), strictly above ingestion
+    # task hard time_limit (660s) and lease duration (300s).
+    broker_transport_options={"visibility_timeout": 3600},
+    # Default time limits for short maintenance tasks; run_ingestion_job overrides
+    # these per-task with longer limits for multi-batch embedding.
     task_soft_time_limit=240,
     task_time_limit=300,
     broker_connection_retry_on_startup=True,
