@@ -223,6 +223,7 @@ async def execute_search(
             ef_search=settings.hnsw_ef_search,
             iterative_scan=settings.hnsw_iterative_scan,
             max_scan_tuples=settings.hnsw_max_scan_tuples,
+            strategy=settings.vector_search_strategy,
         )
         items = [
             SearchResultItem(

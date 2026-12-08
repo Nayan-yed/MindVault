@@ -406,6 +406,26 @@ async def test_search_filters_document_collection_and_page_range(
         assert items[0]["page_end"] == 6
         assert items[0]["document_title"] == "Manual One"
 
+        # Combined filters: collection_id + document_ids + page range together.
+        r_combined = await client.post(
+            "/api/v1/search",
+            json={
+                "query": "Hydraulic turbine",
+                "mode": mode,
+                "filters": {
+                    "collection_id": str(col_id),
+                    "document_ids": [str(doc1_id)],
+                    "page_start": 1,
+                    "page_end": 2,
+                },
+            },
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert r_combined.status_code == 200
+        assert r_combined.json()["total_returned"] == 1
+        assert r_combined.json()["items"][0]["page_start"] == 1
+        assert r_combined.json()["items"][0]["page_end"] == 2
+
         # Filter by doc2 + top_k=1.
         r_doc2 = await client.post(
             "/api/v1/search",
@@ -627,3 +647,72 @@ async def test_query_embedder_concurrency_bounded_by_semaphore(
         assert all(r.status_code == 200 for r in responses)
         assert max_observed <= 2
         assert max_observed >= 1
+
+
+async def test_vector_search_strategy_exact_forces_exact_scan(
+    test_database_url: str,
+    tmp_path: Path,
+    clean_db: None,
+) -> None:
+    """MINDVAULT_VECTOR_SEARCH_STRATEGY=exact forces exact scan (enable_indexscan=off)."""
+    settings = make_settings(
+        database_url=test_database_url,
+        upload_dir=tmp_path / "uploads",
+        embedding_backend="fake",
+        vector_search_strategy="exact",
+    )
+    app = create_app(settings)
+
+    async for client in _client_for(app):
+        reg = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "search-exact@example.com", "password": "StrongPassword123!"},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert reg.status_code == 201
+        user_id = uuid.UUID(reg.json()["id"])
+
+        engine, factory = _sync_factory(test_database_url)
+        try:
+            with factory() as sync_session:
+                doc, _ = _seed_doc_with_chunks(
+                    sync_session,
+                    user_id=user_id,
+                    title="Exact Strategy Doc",
+                    sha_char="f",
+                    chunks_spec=[("Exact scan fallback guarantees recall.", 1, 1)],
+                )
+                doc_id = doc.id
+                sync_session.commit()
+        finally:
+            engine.dispose()  # type: ignore[attr-defined]
+
+        resp = await client.post(
+            "/api/v1/search",
+            json={"query": "Exact scan fallback", "mode": "vector", "top_k": 5},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total_returned"] == 1
+        assert body["items"][0]["document_id"] == str(doc_id)
+
+        # Verify transaction-local planner flags were actually set in exact strategy.
+        async with app.state.session_factory() as session:
+            store = PgVectorStore()
+            qvec = DeterministicFakeEmbedder().embed_query("Exact scan fallback")
+            hits = await store.search(
+                session,
+                user_id=user_id,
+                model=settings.embedding_model_name,
+                query_vector=qvec,
+                top_k=5,
+                strategy="exact",
+            )
+            assert len(hits) == 1
+            from sqlalchemy import text as sa_text
+
+            idx_flag = (await session.execute(sa_text("SHOW enable_indexscan"))).scalar_one()
+            bmp_flag = (await session.execute(sa_text("SHOW enable_bitmapscan"))).scalar_one()
+            assert idx_flag == "off"
+            assert bmp_flag == "off"

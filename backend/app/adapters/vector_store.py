@@ -33,6 +33,7 @@ from app.models.collection_document import CollectionDocument
 from app.models.document import Document
 
 _ALLOWED_ITERATIVE_SCAN_MODES = frozenset({"relaxed_order", "strict_order", "off"})
+_ALLOWED_SEARCH_STRATEGIES = frozenset({"auto", "exact"})
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,7 @@ class VectorStore(Protocol):
         ef_search: int = 64,
         iterative_scan: str = "relaxed_order",
         max_scan_tuples: int = 20_000,
+        strategy: str = "auto",
     ) -> list[VectorSearchHit]: ...
 
 
@@ -233,25 +235,32 @@ class PgVectorStore:
         ef_search: int = 64,
         iterative_scan: str = "relaxed_order",
         max_scan_tuples: int = 20_000,
+        strategy: str = "auto",
     ) -> list[VectorSearchHit]:
+        if strategy not in _ALLOWED_SEARCH_STRATEGIES:
+            raise ValueError(f"Unsupported vector search strategy: {strategy!r}")
         if iterative_scan not in _ALLOWED_ITERATIVE_SCAN_MODES:
             raise ValueError(f"Unsupported hnsw.iterative_scan mode: {iterative_scan!r}")
         effective_ef = max(int(ef_search), int(top_k) * 2)
         effective_max_tuples = max(1_000, int(max_scan_tuples))
 
-        # Transaction-local pgvector settings via set_config (bind-param safe).
-        await session.execute(
-            text("SELECT set_config('hnsw.iterative_scan', :scan_mode, true)"),
-            {"scan_mode": iterative_scan},
-        )
-        await session.execute(
-            text("SELECT set_config('hnsw.ef_search', :ef_search, true)"),
-            {"ef_search": str(effective_ef)},
-        )
-        await session.execute(
-            text("SELECT set_config('hnsw.max_scan_tuples', :max_tuples, true)"),
-            {"max_tuples": str(effective_max_tuples)},
-        )
+        # Transaction-local planner/pgvector settings via set_config (bind-param safe).
+        if strategy == "exact":
+            await session.execute(text("SELECT set_config('enable_indexscan', 'off', true)"))
+            await session.execute(text("SELECT set_config('enable_bitmapscan', 'off', true)"))
+        else:
+            await session.execute(
+                text("SELECT set_config('hnsw.iterative_scan', :scan_mode, true)"),
+                {"scan_mode": iterative_scan},
+            )
+            await session.execute(
+                text("SELECT set_config('hnsw.ef_search', :ef_search, true)"),
+                {"ef_search": str(effective_ef)},
+            )
+            await session.execute(
+                text("SELECT set_config('hnsw.max_scan_tuples', :max_tuples, true)"),
+                {"max_tuples": str(effective_max_tuples)},
+            )
 
         f = filters or VectorSearchFilters()
         if f.document_ids is not None and len(f.document_ids) == 0:
