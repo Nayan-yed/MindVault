@@ -111,3 +111,21 @@ All measurements below were run inside isolated offline `mindvault-api:local` co
   - `MINDVAULT_MAX_EMBEDDING_CONTINUATIONS=30` (maximum continuations per job → permanent `EMBEDDING_TIMEOUT`)
   - `run_ingestion_job`: `soft_time_limit=480`, `time_limit=540`; Valkey `visibility_timeout=3600`
 - **Variance note:** Run-to-run batch latency showed noticeable variance across repeated identical runs (for example `6.91 s–21.77 s` on 16×512 and `3.29 s–5.49 s` on 8×512). The root cause of this variance is **unexplained**; timeouts and lease heartbeats are sized conservatively so occasional slower batches do not cause false lease expiry.
+
+---
+
+## 6. Phase 3.3 Vector Search Benchmarks (`pgvector 0.8.7`)
+
+- **Small corpus (587 real embedded chunks):** PostgreSQL's planner chooses a sequential scan + top-N heapsort (`p50 = 10–23 ms`, `Recall@10 = 1.000`). Small-corpus results are **not predictive** of large-scale HNSW behaviour.
+- **Structured 30k-vector synthetic benchmark (`mindvault_bench_30k`, deleted after run):** `30,000` vectors synthesized from convex combinations of real embeddings + `sigma = 0.02` noise (L2-renormalized), HNSW `m=16, ef_construction=64, vector_cosine_ops` built in `17.72 s` (`maintenance_work_mem = '512MB'`, `max_parallel_maintenance_workers = 0`), evaluated over 25 noisy queries (`top_k = 10`, `hnsw.iterative_scan = relaxed_order`, `hnsw.max_scan_tuples = 20000`):
+
+| Mode | `ef_search` | `Recall@10` | `p50` (ms) | `p95` (ms) | `EXPLAIN ANALYZE` (`actual time`) |
+|---|---:|---:|---:|---:|---|
+| Exact scan | — | `1.000` | `43.91` | `58.43` | `Sort (top-N heapsort)` on seq scan (`56.52 ms`) |
+| HNSW `relaxed_order` | `40` | `1.000` | `2.02` | `4.53` | HNSW + `Incremental Sort` (`0.47 ms`) |
+| **HNSW `relaxed_order`** | **`64`** | **`1.000`** | **`2.43`** | **`4.51`** | HNSW + `Incremental Sort` (`0.80 ms`) |
+| HNSW `relaxed_order` | `100` | `1.000` | `3.41` | `5.33` | HNSW + `Incremental Sort` (`1.41 ms`) |
+| HNSW `relaxed_order` | `200` | `1.000` | `4.19` | `6.94` | HNSW + `Incremental Sort` (`2.29 ms`) |
+| HNSW `relaxed_order` | `400` | `1.000` | `6.38` | `11.00` | HNSW + `Incremental Sort` (`7.68 ms`) |
+
+- **Selected defaults & caveat:** `MINDVAULT_HNSW_EF_SEARCH=64`, `MINDVAULT_HNSW_ITERATIVE_SCAN=relaxed_order`, `MINDVAULT_HNSW_MAX_SCAN_TUPLES=20000`, and `MINDVAULT_VECTOR_SEARCH_STRATEGY=auto` (set to `exact` to force exact scan if HNSW recall ever proves poor). **Large-scale unfiltered recall is only as validated as this 30k synthetic run** (an earlier 100k run with `sigma = 0.15` per dimension yielded `0.175` recall@10; that distribution was noise-dominated and its recall behaviour was not independently diagnosed).
