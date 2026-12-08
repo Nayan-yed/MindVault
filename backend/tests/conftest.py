@@ -122,6 +122,7 @@ def make_settings(**overrides: object) -> Settings:
         "jwt_secret": TEST_JWT_SECRET,
         "cookie_secure": False,
         "allowed_origins": [TEST_ORIGIN],
+        "embedding_backend": "fake",
     }
     values.update(overrides)
     # model_validate builds Settings from exactly these values (no .env, no other
@@ -167,8 +168,8 @@ async def db_session(
     async with db_engine.begin() as conn:
         await conn.execute(
             text(
-                "TRUNCATE TABLE chunks, ingestion_jobs, collection_documents, documents, "
-                "collections, refresh_tokens, users RESTART IDENTITY CASCADE"
+                "TRUNCATE TABLE chunk_embeddings, chunks, ingestion_jobs, collection_documents, "
+                "documents, collections, refresh_tokens, users RESTART IDENTITY CASCADE"
             )
         )
 

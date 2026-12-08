@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
+from app.services.backfill_service import backfill_missing_embeddings
 from app.services.cleanup_service import cleanup_deleted_and_orphaned_files
 from app.services.ingestion_service import (
     execute_ingestion_job,
@@ -56,7 +57,11 @@ def _worker_identity() -> str:
     return f"{socket.gethostname()}:{os.getpid()}"
 
 
-@celery_app.task(name=RUN_INGESTION_TASK_NAME)  # type: ignore[untyped-decorator]
+@celery_app.task(
+    name=RUN_INGESTION_TASK_NAME,
+    soft_time_limit=480,
+    time_limit=540,
+)  # type: ignore[untyped-decorator]
 def run_ingestion_job(job_id: str) -> str:
     """Execute one ingestion job by UUID."""
     settings = get_settings()
@@ -107,4 +112,24 @@ def cleanup_storage_and_deleted_docs() -> dict[str, int]:
         "purged_documents": report.purged_documents,
         "deleted_chunks": report.deleted_chunks,
         "deleted_orphan_files": report.deleted_orphan_files,
+    }
+
+
+@celery_app.task(
+    name="app.workers.tasks.backfill_missing_embeddings",
+    soft_time_limit=600,
+    time_limit=660,
+)  # type: ignore[untyped-decorator]
+def backfill_missing_embeddings_task() -> dict[str, int]:
+    """On-demand task that embeds active-version chunks missing embeddings."""
+    settings = get_settings()
+    configure_logging(settings.log_level, settings.log_format)
+    session_factory = _get_sync_session_factory(settings)
+    report = backfill_missing_embeddings(session_factory, settings)
+    return {
+        "scanned_documents": report.scanned_documents,
+        "embedded_chunks": report.embedded_chunks,
+        "skipped_active_job": report.skipped_active_job,
+        "skipped_version_changed": report.skipped_version_changed,
+        "skipped_lock_busy": report.skipped_lock_busy,
     }

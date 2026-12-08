@@ -63,6 +63,11 @@ services:
       MINDVAULT_COOKIE_SECURE: ${MINDVAULT_COOKIE_SECURE:-false}
       MINDVAULT_ALLOWED_ORIGINS: ${MINDVAULT_ALLOWED_ORIGINS:-["http://localhost:3000","http://127.0.0.1:3000"]}
       MINDVAULT_UPLOAD_DIR: /data/uploads
+      MINDVAULT_EMBEDDING_MODEL_DIR: /app/models/bge-small-en-v1.5
+      MINDVAULT_EMBEDDING_BATCH_SIZE: ${MINDVAULT_EMBEDDING_BATCH_SIZE:-8}
+      MINDVAULT_EMBEDDING_INTRA_OP_THREADS: ${MINDVAULT_EMBEDDING_INTRA_OP_THREADS:-4}
+      MINDVAULT_MAX_EMBEDDING_SECONDS: ${MINDVAULT_MAX_EMBEDDING_SECONDS:-300}
+      MINDVAULT_MAX_EMBEDDING_TOTAL_SECONDS: ${MINDVAULT_MAX_EMBEDDING_TOTAL_SECONDS:-7200}
     volumes:
       - uploads:/data/uploads
     ports:
@@ -86,6 +91,7 @@ services:
 
   worker:
     image: mindvault-api:local
+    mem_limit: 2g
     command:
       [
         "celery",
@@ -93,7 +99,7 @@ services:
         "app.workers.celery_app:celery_app",
         "worker",
         "--loglevel=info",
-        "--concurrency=2",
+        "--concurrency=1",
         "--max-tasks-per-child=100",
       ]
     environment:
@@ -104,6 +110,11 @@ services:
       MINDVAULT_LOG_FORMAT: json
       MINDVAULT_JWT_SECRET: ${MINDVAULT_JWT_SECRET:?Set MINDVAULT_JWT_SECRET (>=32 chars) in .env}
       MINDVAULT_UPLOAD_DIR: /data/uploads
+      MINDVAULT_EMBEDDING_MODEL_DIR: /app/models/bge-small-en-v1.5
+      MINDVAULT_EMBEDDING_BATCH_SIZE: ${MINDVAULT_EMBEDDING_BATCH_SIZE:-8}
+      MINDVAULT_EMBEDDING_INTRA_OP_THREADS: ${MINDVAULT_EMBEDDING_INTRA_OP_THREADS:-4}
+      MINDVAULT_MAX_EMBEDDING_SECONDS: ${MINDVAULT_MAX_EMBEDDING_SECONDS:-300}
+      MINDVAULT_MAX_EMBEDDING_TOTAL_SECONDS: ${MINDVAULT_MAX_EMBEDDING_TOTAL_SECONDS:-7200}
     volumes:
       - uploads:/data/uploads
     depends_on:

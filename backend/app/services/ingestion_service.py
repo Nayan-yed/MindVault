@@ -20,21 +20,33 @@ from __future__ import annotations
 import hashlib
 import logging
 import random
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Protocol
 
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.ingestion.embeddings import (
+    Embedder,
+    EmbeddingFailedError,
+    EmbeddingInvalidOutputError,
+    ModelUnavailableError,
+    compute_content_hash,
+    get_embedder,
+    validate_embeddings,
+)
 from app.models.chunk import Chunk
+from app.models.chunk_embedding import ChunkEmbedding
 from app.models.document import Document
 from app.models.ingestion_job import IngestionJob
 
@@ -42,6 +54,7 @@ logger = logging.getLogger(__name__)
 
 _ACTIVE_JOB_CONSTRAINT = "uq_ingestion_jobs_document_active"
 _VERIFY_CHUNK_SIZE = 65_536
+_EMBEDDING_PROGRESS_LOG_EVERY_N_BATCHES = 5
 
 
 class JobDispatcher(Protocol):
@@ -76,6 +89,8 @@ class ClaimedJob:
     version: int
     attempt_count: int
     max_attempts: int
+    continuation_count: int
+    embedding_started_at: datetime | None
     lease_token: uuid.UUID
     worker_id: str
 
@@ -138,7 +153,14 @@ async def create_ingestion_job(
             )
         )
     ).scalar_one()
-    next_version = max(int(max_job_version), int(doc.active_version or 0)) + 1
+    max_chunk_version = (
+        await session.execute(
+            select(func.coalesce(func.max(Chunk.version), 0)).where(Chunk.document_id == doc.id)
+        )
+    ).scalar_one()
+    next_version = (
+        max(int(max_job_version), int(max_chunk_version), int(doc.active_version or 0)) + 1
+    )
 
     job = IngestionJob(
         document_id=doc.id,
@@ -248,6 +270,45 @@ async def get_latest_jobs_for_documents(
     return {row.document_id: row for row in rows}
 
 
+async def get_indexing_counts_for_documents(
+    session: AsyncSession,
+    *,
+    document_ids: Sequence[uuid.UUID],
+    model_name: str,
+) -> dict[uuid.UUID, tuple[int, int]]:
+    """Return ``{document_id: (active_chunk_count, indexed_chunk_count)}`` in one grouped query.
+
+    Counts only chunks belonging to each document's ``active_version`` and
+    embeddings whose ``model`` and ``content_hash`` match the chunk.
+    """
+    if not document_ids:
+        return {}
+    stmt = (
+        select(
+            Document.id.label("document_id"),
+            func.count(Chunk.id).label("chunk_count"),
+            func.count(ChunkEmbedding.chunk_id).label("indexed_chunk_count"),
+        )
+        .join(
+            Chunk,
+            (Chunk.document_id == Document.id) & (Chunk.version == Document.active_version),
+        )
+        .outerjoin(
+            ChunkEmbedding,
+            (ChunkEmbedding.chunk_id == Chunk.id)
+            & (ChunkEmbedding.model == model_name)
+            & (ChunkEmbedding.content_hash == Chunk.content_hash),
+        )
+        .where(
+            Document.id.in_(list(document_ids)),
+            Document.active_version.is_not(None),
+        )
+        .group_by(Document.id)
+    )
+    rows = (await session.execute(stmt)).all()
+    return {row.document_id: (int(row.chunk_count), int(row.indexed_chunk_count)) for row in rows}
+
+
 async def list_document_chunks(
     session: AsyncSession,
     *,
@@ -352,6 +413,8 @@ def claim_job(
             IngestionJob.version,
             IngestionJob.attempt_count,
             IngestionJob.max_attempts,
+            IngestionJob.continuation_count,
+            IngestionJob.embedding_started_at,
             IngestionJob.lease_token,
             IngestionJob.worker_id,
         )
@@ -369,6 +432,8 @@ def claim_job(
         version=row.version,
         attempt_count=row.attempt_count,
         max_attempts=row.max_attempts,
+        continuation_count=row.continuation_count,
+        embedding_started_at=row.embedding_started_at,
         lease_token=row.lease_token,
         worker_id=row.worker_id,
     )
@@ -435,6 +500,48 @@ def release_lease_for_retry(
     return row is not None
 
 
+def release_lease_for_continuation(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    now: datetime | None = None,
+) -> bool:
+    """Release lease to ``queued`` for a resumable embedding continuation.
+
+    Uses the same fenced release path as transient retry, but:
+    * decrements ``attempt_count`` by 1 so the next claim leaves ``attempt_count``
+      unchanged (continuations do not consume ingestion attempts),
+    * increments ``continuation_count`` by 1, and
+    * resets ``dispatch_count`` to 0 for the fresh continuation slice.
+    """
+    ts = now or datetime.now(UTC)
+    row = session.execute(
+        update(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .values(
+            status="queued",
+            stage="embedding",
+            attempt_count=func.greatest(0, IngestionJob.attempt_count - 1),
+            continuation_count=IngestionJob.continuation_count + 1,
+            dispatch_count=0,
+            worker_id=None,
+            lease_token=None,
+            lease_expires_at=None,
+            error_code=None,
+            error_message=None,
+            last_dispatched_at=ts,
+        )
+        .returning(IngestionJob.id)
+    ).first()
+    session.commit()
+    return row is not None
+
+
 def _apply_document_failure_state(doc: Document, error_message: str) -> None:
     """Update document status on job failure while preserving any previous active version."""
     if doc.deleted_at is not None:
@@ -445,6 +552,315 @@ def _apply_document_failure_state(doc: Document, error_message: str) -> None:
         return
     doc.status = "failed"
     doc.error_message = error_message
+
+
+def _delete_staged_version_chunks(
+    session: Session,
+    *,
+    document_id: uuid.UUID,
+    version: int,
+    active_version: int | None,
+) -> None:
+    """Delete staged chunks (and cascading embeddings) for a non-active failed/cancelled version."""
+    if active_version is not None and active_version == version:
+        return
+    session.execute(delete(Chunk).where(Chunk.document_id == document_id, Chunk.version == version))
+
+
+@dataclass(frozen=True)
+class StagedChunkForEmbedding:
+    id: uuid.UUID
+    chunk_index: int
+    content: str
+    content_hash: str
+    token_count: int
+
+
+@dataclass(frozen=True)
+class StagingResult:
+    status: Literal["staged", "cancelled", "lease_lost"]
+    pending: list[StagedChunkForEmbedding]
+    total_chunks: int
+    already_embedded: int
+    embedding_started_at: datetime | None
+
+
+def stage_chunks_for_embedding(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    chunks: Sequence[object],
+    model_name: str,
+    lease_seconds: int,
+    now: datetime | None = None,
+) -> StagingResult:
+    """Idempotently stage version chunks, prune stale tail chunks, and return unembedded ones.
+
+    * Uses ``ON CONFLICT (document_id, version, chunk_index) DO UPDATE`` so retries
+      preserve ``chunks.id`` values and never duplicate rows.
+    * Deletes any staged chunks of ``job.version`` with ``chunk_index >= len(chunks)``.
+    * Skips chunks that already have a ``chunk_embeddings`` row for ``model_name``
+      with a matching ``content_hash`` (safe resume without re-embedding).
+    * Advances stage to ``embedding``, records ``total_chunks``/``embedded_chunks``
+      and ``embedding_started_at``, and renews the lease in the same transaction.
+    """
+    from app.ingestion.chunker import DraftChunk
+
+    ts = now or datetime.now(UTC)
+    job = session.execute(
+        select(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if job is None:
+        session.rollback()
+        return StagingResult("lease_lost", [], 0, 0, None)
+
+    doc = session.execute(
+        select(Document).where(Document.id == job.document_id).with_for_update()
+    ).scalar_one_or_none()
+    if doc is None or doc.deleted_at is not None:
+        job.status = "cancelled"
+        job.worker_id = None
+        job.lease_token = None
+        job.lease_expires_at = None
+        job.finished_at = ts
+        _delete_staged_version_chunks(
+            session,
+            document_id=job.document_id,
+            version=job.version,
+            active_version=doc.active_version if doc is not None else None,
+        )
+        session.commit()
+        return StagingResult("cancelled", [], 0, 0, None)
+
+    upsert_values: list[dict[str, object]] = []
+    for item in chunks:
+        assert isinstance(item, DraftChunk)  # noqa: S101
+        upsert_values.append(
+            {
+                "document_id": doc.id,
+                "user_id": job.user_id,
+                "version": job.version,
+                "chunk_index": item.chunk_index,
+                "content": item.content,
+                "content_hash": compute_content_hash(item.content),
+                "token_count": item.token_count,
+                "char_start": item.char_start,
+                "char_end": item.char_end,
+                "page_start": item.page_start,
+                "page_end": item.page_end,
+                "section_path": list(item.section_path),
+                "metadata": {},
+            }
+        )
+
+    stmt = pg_insert(Chunk).values(upsert_values)
+    upsert_stmt = stmt.on_conflict_do_update(
+        constraint="uq_chunks_document_version_index",
+        set_={
+            "content": stmt.excluded.content,
+            "content_hash": stmt.excluded.content_hash,
+            "token_count": stmt.excluded.token_count,
+            "char_start": stmt.excluded.char_start,
+            "char_end": stmt.excluded.char_end,
+            "page_start": stmt.excluded.page_start,
+            "page_end": stmt.excluded.page_end,
+            "section_path": stmt.excluded.section_path,
+            "metadata": stmt.excluded.metadata,
+        },
+    ).returning(
+        Chunk.id,
+        Chunk.chunk_index,
+        Chunk.content,
+        Chunk.content_hash,
+        Chunk.token_count,
+    )
+    staged_rows = list(session.execute(upsert_stmt).all())
+
+    # Prune any leftover staged chunks from a prior attempt that had more chunks.
+    session.execute(
+        delete(Chunk).where(
+            Chunk.document_id == doc.id,
+            Chunk.version == job.version,
+            Chunk.chunk_index >= len(upsert_values),
+        )
+    )
+
+    chunk_ids = [row.id for row in staged_rows]
+    existing_hashes: dict[uuid.UUID, str] = {}
+    if chunk_ids:
+        existing = session.execute(
+            select(ChunkEmbedding.chunk_id, ChunkEmbedding.content_hash).where(
+                ChunkEmbedding.chunk_id.in_(chunk_ids),
+                ChunkEmbedding.model == model_name,
+            )
+        ).all()
+        existing_hashes = {row.chunk_id: row.content_hash for row in existing}
+
+    pending = [
+        StagedChunkForEmbedding(
+            id=row.id,
+            chunk_index=row.chunk_index,
+            content=row.content,
+            content_hash=row.content_hash,
+            token_count=row.token_count,
+        )
+        for row in staged_rows
+        if existing_hashes.get(row.id) != row.content_hash
+    ]
+
+    total_chunks = len(staged_rows)
+    already_embedded = total_chunks - len(pending)
+    if job.embedding_started_at is None:
+        job.embedding_started_at = ts
+    embedding_started_at = job.embedding_started_at
+
+    job.stage = "embedding"
+    job.total_chunks = total_chunks
+    job.embedded_chunks = already_embedded
+    job.lease_expires_at = ts + timedelta(seconds=lease_seconds)
+    session.commit()
+    return StagingResult(
+        status="staged",
+        pending=pending,
+        total_chunks=total_chunks,
+        already_embedded=already_embedded,
+        embedding_started_at=embedding_started_at,
+    )
+
+
+def commit_embedding_batch(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    user_id: uuid.UUID,
+    model_name: str,
+    batch_items: Sequence[tuple[StagedChunkForEmbedding, list[float]]],
+    lease_seconds: int,
+    embedded_chunks: int,
+    total_chunks: int,
+    now: datetime | None = None,
+) -> Literal["committed", "lease_lost"]:
+    """Upsert one batch of embeddings, update progress, and renew lease under fencing.
+
+    Called AFTER ONNX inference completes so no DB row lock is held during inference.
+    """
+    ts = now or datetime.now(UTC)
+    job = session.execute(
+        select(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if job is None:
+        session.rollback()
+        return "lease_lost"
+
+    if batch_items:
+        values = [
+            {
+                "chunk_id": chunk.id,
+                "model": model_name,
+                "user_id": user_id,
+                "content_hash": chunk.content_hash,
+                "embedding": vector,
+                "created_at": ts,
+            }
+            for chunk, vector in batch_items
+        ]
+        stmt = pg_insert(ChunkEmbedding).values(values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[ChunkEmbedding.chunk_id, ChunkEmbedding.model],
+            set_={
+                "content_hash": stmt.excluded.content_hash,
+                "embedding": stmt.excluded.embedding,
+                "created_at": stmt.excluded.created_at,
+            },
+        )
+        session.execute(stmt)
+
+    job.embedded_chunks = embedded_chunks
+    job.total_chunks = total_chunks
+    job.lease_expires_at = ts + timedelta(seconds=lease_seconds)
+    session.commit()
+    return "committed"
+
+
+def finalize_staged_version_swap(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    extractor_name: str,
+    extractor_version: str,
+    cleaner_version: str,
+    embedding_model: str,
+    now: datetime | None = None,
+) -> Literal["succeeded", "cancelled", "lease_lost"]:
+    """Atomically swap ``documents.active_version`` after all staged chunks are embedded."""
+    ts = now or datetime.now(UTC)
+    job = session.execute(
+        select(IngestionJob)
+        .where(
+            IngestionJob.id == job_id,
+            IngestionJob.status == "running",
+            IngestionJob.lease_token == lease_token,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if job is None:
+        session.rollback()
+        return "lease_lost"
+
+    doc = session.execute(
+        select(Document).where(Document.id == job.document_id).with_for_update()
+    ).scalar_one_or_none()
+    if doc is None or doc.deleted_at is not None:
+        job.status = "cancelled"
+        job.worker_id = None
+        job.lease_token = None
+        job.lease_expires_at = None
+        job.finished_at = ts
+        _delete_staged_version_chunks(
+            session,
+            document_id=job.document_id,
+            version=job.version,
+            active_version=doc.active_version if doc is not None else None,
+        )
+        session.commit()
+        return "cancelled"
+
+    doc.active_version = job.version
+    doc.status = "ready"
+    doc.error_message = None
+
+    job.status = "succeeded"
+    job.stage = "completed"
+    job.extractor_name = extractor_name
+    job.extractor_version = extractor_version
+    job.cleaner_version = cleaner_version
+    job.embedding_model = embedding_model
+    job.worker_id = None
+    job.lease_token = None
+    job.lease_expires_at = None
+    job.error_code = None
+    job.error_message = None
+    job.finished_at = ts
+
+    # Delete superseded old-version chunks (cascades to old chunk_embeddings).
+    session.execute(delete(Chunk).where(Chunk.document_id == doc.id, Chunk.version != job.version))
+    session.commit()
+    return "succeeded"
 
 
 def complete_job(
@@ -551,6 +967,7 @@ def complete_job_with_chunks(
                 version=job.version,
                 chunk_index=item.chunk_index,
                 content=item.content,
+                content_hash=compute_content_hash(item.content),
                 token_count=item.token_count,
                 char_start=item.char_start,
                 char_end=item.char_end,
@@ -621,6 +1038,12 @@ def fail_job_permanently(
     job.finished_at = ts
     if doc is not None:
         _apply_document_failure_state(doc, error_message)
+    _delete_staged_version_chunks(
+        session,
+        document_id=job.document_id,
+        version=job.version,
+        active_version=doc.active_version if doc is not None else None,
+    )
 
     session.commit()
     return "failed"
@@ -694,6 +1117,7 @@ def execute_ingestion_job(
     worker_id: str,
     dispatch_fn: Callable[[uuid.UUID, int], str | None],
     process_fn: ProcessFn | None = None,
+    embedder: Embedder | None = None,
 ) -> str:
     """Run one worker execution of ``job_id`` with atomic claim, retries, and lease fencing."""
     with session_factory() as session:
@@ -709,6 +1133,34 @@ def execute_ingestion_job(
         )
         return "skipped"
 
+    job_started_mono = time.monotonic()
+    log_ctx = {"job_id": str(claimed.id), "document_id": str(claimed.document_id)}
+    total_chunks_logged: int | None = None
+    embedded_so_far_logged = 0
+
+    def _finish(outcome: str, *, error_code: str | None = None) -> str:
+        extra: dict[str, object] = {
+            **log_ctx,
+            "outcome": outcome,
+            "elapsed_seconds": round(time.monotonic() - job_started_mono, 2),
+            "embedded_chunks": embedded_so_far_logged,
+            "total_chunks": total_chunks_logged,
+        }
+        if error_code is not None:
+            extra["error_code"] = error_code
+        logger.info("Ingestion job finished", extra=extra)
+        return outcome
+
+    logger.info(
+        "Ingestion job started",
+        extra={
+            **log_ctx,
+            "version": claimed.version,
+            "attempt_count": claimed.attempt_count,
+            "continuation_count": claimed.continuation_count,
+        },
+    )
+
     with session_factory() as session:
         doc = session.execute(
             select(Document).where(Document.id == claimed.document_id)
@@ -716,13 +1168,17 @@ def execute_ingestion_job(
 
     if doc is None or doc.deleted_at is not None:
         with session_factory() as session:
-            return complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
+            return _finish(
+                complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
+            )
 
     try:
         if process_fn is not None:
             process_fn(doc, claimed)
             with session_factory() as session:
-                return complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
+                return _finish(
+                    complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
+                )
 
         from app.ingestion.chunker import chunk_document
         from app.ingestion.cleaner import clean_extracted_document
@@ -737,7 +1193,8 @@ def execute_ingestion_job(
                 lease_token=claimed.lease_token,
                 stage="extracting",
             ):
-                return "lease_lost"
+                return _finish("lease_lost")
+        logger.info("Ingestion stage transition", extra={**log_ctx, "stage": "extracting"})
         extracted = extract_document(file_path, doc.mime_type, settings)
 
         with session_factory() as session:
@@ -747,7 +1204,8 @@ def execute_ingestion_job(
                 lease_token=claimed.lease_token,
                 stage="cleaning",
             ):
-                return "lease_lost"
+                return _finish("lease_lost")
+        logger.info("Ingestion stage transition", extra={**log_ctx, "stage": "cleaning"})
         cleaned = clean_extracted_document(extracted)
         if not cleaned.canonical_text.strip():
             raise PermanentIngestionError(
@@ -762,7 +1220,8 @@ def execute_ingestion_job(
                 lease_token=claimed.lease_token,
                 stage="chunking",
             ):
-                return "lease_lost"
+                return _finish("lease_lost")
+        logger.info("Ingestion stage transition", extra={**log_ctx, "stage": "chunking"})
         draft_chunks = chunk_document(cleaned, settings)
         if not draft_chunks:
             raise PermanentIngestionError(
@@ -770,15 +1229,176 @@ def execute_ingestion_job(
                 "Document produced zero chunks after cleaning",
             )
 
+        try:
+            active_embedder = embedder if embedder is not None else get_embedder(settings)
+        except ModelUnavailableError as exc:
+            raise PermanentIngestionError("MODEL_UNAVAILABLE", str(exc)) from exc
+
         with session_factory() as session:
-            return complete_job_with_chunks(
+            staging = stage_chunks_for_embedding(
                 session,
                 job_id=claimed.id,
                 lease_token=claimed.lease_token,
-                chunks=list(draft_chunks),
-                extractor_name=cleaned.extractor_name,
-                extractor_version=cleaned.extractor_version,
-                cleaner_version=cleaned.cleaner_version,
+                chunks=draft_chunks,
+                model_name=active_embedder.model_name,
+                lease_seconds=settings.ingestion_lease_seconds,
+            )
+        if staging.status != "staged":
+            return _finish(staging.status)
+
+        pending_chunks = staging.pending
+        total_chunks = staging.total_chunks
+        embedded_so_far = staging.already_embedded
+        total_chunks_logged = total_chunks
+        embedded_so_far_logged = embedded_so_far
+        embedding_started_at = staging.embedding_started_at or datetime.now(UTC)
+        logger.info(
+            "Ingestion stage transition",
+            extra={
+                **log_ctx,
+                "stage": "embedding",
+                "embedded_chunks": embedded_so_far,
+                "total_chunks": total_chunks,
+                "pending_chunks": len(pending_chunks),
+            },
+        )
+
+        # Sort ascending by token_count to minimize padding inside each batch.
+        pending_chunks.sort(key=lambda c: (c.token_count, c.chunk_index))
+        batch_size = settings.embedding_batch_size
+        task_embed_started = time.monotonic()
+        chunks_in_slice = 0
+
+        for batches_in_slice, start in enumerate(
+            range(0, len(pending_chunks), batch_size), start=1
+        ):
+            total_elapsed = (datetime.now(UTC) - embedding_started_at).total_seconds()
+            if total_elapsed >= settings.max_embedding_total_seconds:
+                raise PermanentIngestionError(
+                    "EMBEDDING_TIMEOUT",
+                    f"Embedding exceeded max_embedding_total_seconds "
+                    f"({settings.max_embedding_total_seconds}s)",
+                )
+
+            batch = pending_chunks[start : start + batch_size]
+            # Run inference OUTSIDE any DB transaction or row lock.
+            try:
+                vectors = active_embedder.embed_passages([c.content for c in batch])
+                validate_embeddings(
+                    vectors,
+                    expected_count=len(batch),
+                    expected_dims=active_embedder.dimensions,
+                )
+            except ModelUnavailableError as exc:
+                raise PermanentIngestionError("MODEL_UNAVAILABLE", str(exc)) from exc
+            except EmbeddingInvalidOutputError as exc:
+                raise PermanentIngestionError("EMBEDDING_INVALID_OUTPUT", str(exc)) from exc
+            except EmbeddingFailedError as exc:
+                raise TransientIngestionError("EMBEDDING_FAILED", str(exc)) from exc
+
+            embedded_so_far += len(batch)
+            embedded_so_far_logged = embedded_so_far
+            chunks_in_slice += len(batch)
+            try:
+                with session_factory() as session:
+                    batch_status = commit_embedding_batch(
+                        session,
+                        job_id=claimed.id,
+                        lease_token=claimed.lease_token,
+                        user_id=claimed.user_id,
+                        model_name=active_embedder.model_name,
+                        batch_items=list(zip(batch, vectors, strict=True)),
+                        lease_seconds=settings.ingestion_lease_seconds,
+                        embedded_chunks=embedded_so_far,
+                        total_chunks=total_chunks,
+                    )
+            except SQLAlchemyError as exc:
+                raise TransientIngestionError(
+                    "EMBEDDING_FAILED",
+                    f"Database error committing embedding batch: {type(exc).__name__}",
+                ) from exc
+
+            if batch_status != "committed":
+                return _finish(batch_status)
+
+            has_more_batches = (start + batch_size) < len(pending_chunks)
+            if (
+                batches_in_slice % _EMBEDDING_PROGRESS_LOG_EVERY_N_BATCHES == 0
+                or not has_more_batches
+            ):
+                slice_elapsed = max(1e-6, time.monotonic() - task_embed_started)
+                logger.info(
+                    "Embedding progress",
+                    extra={
+                        **log_ctx,
+                        "embedded_chunks": embedded_so_far,
+                        "total_chunks": total_chunks,
+                        "chunks_per_second": round(chunks_in_slice / slice_elapsed, 2),
+                    },
+                )
+
+            if has_more_batches:
+                total_elapsed = (datetime.now(UTC) - embedding_started_at).total_seconds()
+                if total_elapsed >= settings.max_embedding_total_seconds:
+                    raise PermanentIngestionError(
+                        "EMBEDDING_TIMEOUT",
+                        f"Embedding exceeded max_embedding_total_seconds "
+                        f"({settings.max_embedding_total_seconds}s)",
+                    )
+                if (time.monotonic() - task_embed_started) >= settings.max_embedding_seconds:
+                    if claimed.continuation_count >= settings.max_embedding_continuations:
+                        raise PermanentIngestionError(
+                            "EMBEDDING_TIMEOUT",
+                            f"Embedding exceeded max_embedding_continuations "
+                            f"({settings.max_embedding_continuations})",
+                        )
+                    with session_factory() as session:
+                        released = release_lease_for_continuation(
+                            session,
+                            job_id=claimed.id,
+                            lease_token=claimed.lease_token,
+                        )
+                    if not released:
+                        return _finish("lease_lost")
+                    logger.info(
+                        "Ingestion job continuing in next slice",
+                        extra={
+                            **log_ctx,
+                            "continuation_count": claimed.continuation_count + 1,
+                            "embedded_chunks": embedded_so_far,
+                            "total_chunks": total_chunks,
+                            "elapsed_seconds": round(time.monotonic() - job_started_mono, 2),
+                        },
+                    )
+                    task_id = dispatch_fn(claimed.id, 0)
+                    if task_id is not None:
+                        with session_factory() as session:
+                            session.execute(
+                                update(IngestionJob)
+                                .where(
+                                    IngestionJob.id == claimed.id,
+                                    IngestionJob.status == "queued",
+                                )
+                                .values(
+                                    celery_task_id=task_id,
+                                    dispatch_count=IngestionJob.dispatch_count + 1,
+                                    last_dispatched_at=datetime.now(UTC),
+                                )
+                            )
+                            session.commit()
+                    return _finish("continued")
+
+        with session_factory() as session:
+            return _finish(
+                finalize_staged_version_swap(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    extractor_name=cleaned.extractor_name,
+                    extractor_version=cleaned.extractor_version,
+                    cleaner_version=cleaned.cleaner_version,
+                    embedding_model=active_embedder.model_name,
+                )
             )
     except TransientIngestionError as exc:
         if claimed.attempt_count < claimed.max_attempts:
@@ -793,9 +1413,9 @@ def execute_ingestion_job(
             if not released:
                 logger.warning(
                     "Lost lease before releasing transient retry",
-                    extra={"job_id": str(claimed.id)},
+                    extra=log_ctx,
                 )
-                return "lease_lost"
+                return _finish("lease_lost")
             countdown = compute_retry_backoff_seconds(
                 claimed.attempt_count,
                 base_delay_seconds=settings.ingestion_retry_base_delay_seconds,
@@ -814,34 +1434,43 @@ def execute_ingestion_job(
                         )
                     )
                     session.commit()
-            return "requeued"
+            return _finish("requeued", error_code=exc.error_code)
 
         with session_factory() as session:
-            return fail_job_permanently(
-                session,
-                job_id=claimed.id,
-                lease_token=claimed.lease_token,
+            return _finish(
+                fail_job_permanently(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    error_code="MAX_RETRIES_EXCEEDED",
+                    error_message=f"{exc.message} (exhausted {claimed.max_attempts} attempts)",
+                ),
                 error_code="MAX_RETRIES_EXCEEDED",
-                error_message=f"{exc.message} (exhausted {claimed.max_attempts} attempts)",
             )
     except PermanentIngestionError as exc:
         with session_factory() as session:
-            return fail_job_permanently(
-                session,
-                job_id=claimed.id,
-                lease_token=claimed.lease_token,
+            return _finish(
+                fail_job_permanently(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    error_code=exc.error_code,
+                    error_message=exc.message,
+                ),
                 error_code=exc.error_code,
-                error_message=exc.message,
             )
     except Exception as exc:
-        logger.exception("Unexpected error during ingestion job", extra={"job_id": str(claimed.id)})
+        logger.exception("Unexpected error during ingestion job", extra=log_ctx)
         with session_factory() as session:
-            return fail_job_permanently(
-                session,
-                job_id=claimed.id,
-                lease_token=claimed.lease_token,
+            return _finish(
+                fail_job_permanently(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    error_code="INTERNAL_ERROR",
+                    error_message=f"Unexpected ingestion failure: {type(exc).__name__}",
+                ),
                 error_code="INTERNAL_ERROR",
-                error_message=f"Unexpected ingestion failure: {type(exc).__name__}",
             )
 
 
@@ -904,6 +1533,12 @@ def reap_stale_jobs(
                 job.finished_at = ts
                 if doc is not None:
                     _apply_document_failure_state(doc, err_msg)
+                _delete_staged_version_chunks(
+                    session,
+                    document_id=job.document_id,
+                    version=job.version,
+                    active_version=doc.active_version if doc is not None else None,
+                )
                 failed_crash_limit += 1
         session.commit()
 
@@ -944,6 +1579,12 @@ def reap_stale_jobs(
                 job.finished_at = ts
                 if doc is not None:
                     _apply_document_failure_state(doc, err_msg)
+                _delete_staged_version_chunks(
+                    session,
+                    document_id=job.document_id,
+                    version=job.version,
+                    active_version=doc.active_version if doc is not None else None,
+                )
                 failed_dispatch_timeout += 1
         session.commit()
 

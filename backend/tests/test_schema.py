@@ -9,7 +9,16 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from app.models import Collection, CollectionDocument, Document, RefreshToken, User
+from app.ingestion.embeddings import DeterministicFakeEmbedder, compute_content_hash
+from app.models import (
+    Chunk,
+    ChunkEmbedding,
+    Collection,
+    CollectionDocument,
+    Document,
+    RefreshToken,
+    User,
+)
 from tests.conftest import assert_test_database, run_alembic
 
 SAMPLE_SHA256_A = "a" * 64
@@ -363,4 +372,136 @@ async def test_collection_documents_composite_fk_enforces_same_owner(
     await db_session.delete(doc_a)
     await db_session.flush()
     remaining = (await db_session.execute(select(CollectionDocument))).scalars().all()
+    assert remaining == []
+
+
+async def test_chunks_tsv_and_embedding_indexes_exist(db_session: AsyncSession) -> None:
+    # Verify chunks.tsv generated column exists as tsvector.
+    col_row = (
+        await db_session.execute(
+            text(
+                "SELECT data_type, is_generated "
+                "FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'chunks' AND column_name = 'tsv'"
+            )
+        )
+    ).first()
+    assert col_row is not None
+    assert col_row.data_type == "tsvector"
+    assert col_row.is_generated == "ALWAYS"
+
+    # Verify GIN index on chunks.tsv and HNSW cosine index on chunk_embeddings.embedding.
+    indexes = {
+        row.indexname: row.indexdef
+        for row in (
+            await db_session.execute(
+                text(
+                    "SELECT indexname, indexdef FROM pg_indexes "
+                    "WHERE schemaname = 'public' "
+                    "AND indexname IN ('ix_chunks_tsv_gin', 'ix_chunk_embeddings_embedding_hnsw')"
+                )
+            )
+        ).all()
+    }
+    assert "ix_chunks_tsv_gin" in indexes
+    assert (
+        "USING gin" in indexes["ix_chunks_tsv_gin"].lower()
+        or "using gin" in indexes["ix_chunks_tsv_gin"].lower()
+    )
+    assert "ix_chunk_embeddings_embedding_hnsw" in indexes
+    hnsw_def = indexes["ix_chunk_embeddings_embedding_hnsw"].lower()
+    assert "using hnsw" in hnsw_def
+    assert "vector_cosine_ops" in hnsw_def
+
+    # Verify tsv populates automatically when inserting a chunk.
+    user = await _create_user(db_session, "tsv-user@example.com")
+    doc = _make_document(user.id, sha256=SAMPLE_SHA256_A)
+    db_session.add(doc)
+    await db_session.flush()
+
+    content = "PostgreSQL full-text search indexes technical documents."
+    chunk = Chunk(
+        document_id=doc.id,
+        user_id=user.id,
+        version=1,
+        chunk_index=0,
+        content=content,
+        content_hash=compute_content_hash(content),
+        token_count=10,
+        char_start=0,
+        char_end=len(content),
+    )
+    db_session.add(chunk)
+    await db_session.flush()
+
+    matched = (
+        await db_session.execute(
+            text(
+                "SELECT id FROM chunks "
+                "WHERE id = :id AND tsv @@ plainto_tsquery('english', 'technical')"
+            ),
+            {"id": chunk.id},
+        )
+    ).scalar_one_or_none()
+    assert matched == chunk.id
+
+
+async def test_chunk_embeddings_composite_fk_enforces_same_owner_and_cascade(
+    db_session: AsyncSession,
+) -> None:
+    user_a = await _create_user(db_session, "emb-owner-a@example.com")
+    user_b = await _create_user(db_session, "emb-owner-b@example.com")
+
+    doc_a = _make_document(user_a.id, sha256=SAMPLE_SHA256_A)
+    db_session.add(doc_a)
+    await db_session.flush()
+
+    content = "Owner A private chunk content."
+    content_hash = compute_content_hash(content)
+    chunk_a = Chunk(
+        document_id=doc_a.id,
+        user_id=user_a.id,
+        version=1,
+        chunk_index=0,
+        content=content,
+        content_hash=content_hash,
+        token_count=6,
+        char_start=0,
+        char_end=len(content),
+    )
+    db_session.add(chunk_a)
+    await db_session.flush()
+
+    vector = DeterministicFakeEmbedder().embed_passages([content])[0]
+
+    # Cross-user insert (chunk belongs to user_a, embedding claims user_b) MUST fail.
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                ChunkEmbedding(
+                    chunk_id=chunk_a.id,
+                    model="BAAI/bge-small-en-v1.5",
+                    user_id=user_b.id,
+                    content_hash=content_hash,
+                    embedding=vector,
+                )
+            )
+            await db_session.flush()
+
+    # Same-owner insert succeeds.
+    db_session.add(
+        ChunkEmbedding(
+            chunk_id=chunk_a.id,
+            model="BAAI/bge-small-en-v1.5",
+            user_id=user_a.id,
+            content_hash=content_hash,
+            embedding=vector,
+        )
+    )
+    await db_session.flush()
+
+    # Deleting the chunk cascades to chunk_embeddings.
+    await db_session.delete(chunk_a)
+    await db_session.flush()
+    remaining = (await db_session.execute(select(ChunkEmbedding))).scalars().all()
     assert remaining == []

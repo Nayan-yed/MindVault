@@ -25,6 +25,9 @@ export interface DocumentItem {
   latest_job_stage: string | null;
   latest_job_error_code: string | null;
   latest_job_error_message: string | null;
+  chunk_count?: number;
+  indexed_chunk_count?: number;
+  is_indexed?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -38,12 +41,16 @@ export interface IngestionJobItem {
   attempt_count: number;
   max_attempts: number;
   dispatch_count: number;
+  continuation_count?: number;
+  embedded_chunks?: number;
+  total_chunks?: number | null;
   last_dispatched_at: string | null;
   error_code: string | null;
   error_message: string | null;
   extractor_name: string | null;
   extractor_version: string | null;
   cleaner_version: string | null;
+  embedding_model?: string | null;
   started_at: string | null;
   finished_at: string | null;
   created_at: string;

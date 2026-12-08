@@ -5,6 +5,7 @@ autogenerate and ``alembic check`` see the complete schema.
 """
 
 from app.models.chunk import Chunk
+from app.models.chunk_embedding import ChunkEmbedding
 from app.models.collection import Collection
 from app.models.collection_document import CollectionDocument
 from app.models.document import Document
@@ -14,6 +15,7 @@ from app.models.user import User
 
 __all__ = [
     "Chunk",
+    "ChunkEmbedding",
     "Collection",
     "CollectionDocument",
     "Document",

@@ -201,6 +201,9 @@ jobs:
           docker compose -p mindvault-ci ps -a
           exit 1
 
+      - name: Verify real ONNX model golden-vector parity (offline)
+        run: docker run --rm --network=none mindvault-api:local python -m app.ingestion.golden_check
+
       - name: Install Playwright & Chromium
         working-directory: frontend
         run: |

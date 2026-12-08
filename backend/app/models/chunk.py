@@ -1,7 +1,9 @@
-"""Document text chunk model with DB-enforced user isolation and 512-token cap.
+"""Document text chunk model with DB-enforced user isolation, 512-token cap, and FTS.
 
-Note: Full-text search ``tsv`` (``tsvector`` + GIN index) is intentionally
-deferred to a Phase 3 migration.
+Note on ``tsv``: PostgreSQL's ``'english'`` full-text configuration performs
+English stemming and stop-word removal. Recall for French, Spanish, and other
+non-English text is reduced in keyword mode (documented Phase 3 limitation;
+vector search covers multilingual semantics within BGE's training distribution).
 """
 
 import uuid
@@ -10,6 +12,7 @@ from typing import Any
 
 from sqlalchemy import (
     CheckConstraint,
+    Computed,
     DateTime,
     ForeignKeyConstraint,
     Index,
@@ -18,7 +21,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, UUIDPrimaryKeyMixin
@@ -35,6 +38,11 @@ class Chunk(UUIDPrimaryKeyMixin, Base):
             name="fk_chunks_document_owner",
         ),
         UniqueConstraint(
+            "id",
+            "user_id",
+            name="uq_chunks_id_user",
+        ),
+        UniqueConstraint(
             "document_id",
             "version",
             "chunk_index",
@@ -43,6 +51,7 @@ class Chunk(UUIDPrimaryKeyMixin, Base):
         CheckConstraint("version >= 1", name="version_positive"),
         CheckConstraint("chunk_index >= 0", name="chunk_index_non_negative"),
         CheckConstraint("btrim(content) <> ''", name="content_not_blank"),
+        CheckConstraint("length(content_hash) = 64", name="content_hash_sha256"),
         # Hard 512-token cap (including overlap and [CLS]/[SEP] special tokens).
         CheckConstraint(
             "token_count > 0 AND token_count <= 512",
@@ -66,6 +75,12 @@ class Chunk(UUIDPrimaryKeyMixin, Base):
             "version",
             "chunk_index",
         ),
+        # GIN index for full-text keyword search (English stemming config).
+        Index(
+            "ix_chunks_tsv_gin",
+            "tsv",
+            postgresql_using="gin",
+        ),
     )
 
     document_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
@@ -73,6 +88,12 @@ class Chunk(UUIDPrimaryKeyMixin, Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    tsv: Mapped[Any] = mapped_column(
+        TSVECTOR,
+        Computed("to_tsvector('english', content)", persisted=True),
+        nullable=False,
+    )
     token_count: Mapped[int] = mapped_column(Integer, nullable=False)
     char_start: Mapped[int] = mapped_column(Integer, nullable=False)
     char_end: Mapped[int] = mapped_column(Integer, nullable=False)

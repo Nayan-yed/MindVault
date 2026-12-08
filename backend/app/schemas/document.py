@@ -23,6 +23,9 @@ class DocumentResponse(BaseModel):
     latest_job_stage: str | None = None
     latest_job_error_code: str | None = None
     latest_job_error_message: str | None = None
+    chunk_count: int = 0
+    indexed_chunk_count: int = 0
+    is_indexed: bool = False
     created_at: datetime
     updated_at: datetime
 

@@ -75,3 +75,39 @@ Built a temporary Docker image extending `mindvault-api:local` (`43.82 GB` free 
 - **`4.1×` faster single-query latency** (`14.21 ms` in Linux container, `19.17 ms` on Windows) for responsive `POST /api/v1/search`.
 - **`2.8×` faster cold start** (`830 ms` in container) and **`240 MiB` Linux container RSS**.
 - **Runtime hygiene note for 3.2:** Set `ort.set_default_logger_severity(3)` to silence ONNX Runtime's harmless telemetry-ID warning under our non-root `--no-create-home` container user.
+
+---
+
+## 5. Phase 3.2 Container Tuning (Batch Size, Arena Flags & Thread Count)
+
+All measurements below were run inside isolated offline `mindvault-api:local` containers (`--network=none`, 4 vCPUs, 512-token worst-case inputs, 5 runs per configuration).
+
+### Batch Size & Arena / Memory Pattern (`intra_op_threads = 4`)
+
+| `batch_size` | `enable_cpu_mem_arena` & `enable_mem_pattern` | Median batch (s) | Median `chunks/s` | Peak RSS (MiB) |
+|---:|:---:|---:|---:|---:|
+| `4` | `True` (default) | `2.809` | `1.424` | `441.0` |
+| `4` | `False` | `1.906` | `2.099` | `457.2` |
+| **`8`** | **`True` (default)** | **`3.425`** | **`2.336`** | **`670.6`** |
+| `8` | `False` | `5.896` | `1.357` | `697.6` |
+| `16` | `True` (default) | `6.692` | `2.391` | `1,123.8` |
+| `16` | `False` | `7.586` | `2.109` | `989.8` |
+
+### Intra-Op Thread Sweep (`batch_size = 8`, default arena/mem_pattern)
+
+| `intra_op_threads` | Median batch (s) | Median `chunks/s` | Peak RSS (MiB) |
+|---:|---:|---:|---:|
+| `1` | `7.648` | `1.046` | `674.4` |
+| `2` | `3.971` | `2.015` | `676.5` |
+| `3` | `4.492` | `1.781` | `670.0` |
+| **`4`** | **`3.472`** | **`2.304`** | **`658.3`** |
+
+### Selected Production Defaults & Budgets
+
+- **Batch & threading:** `MINDVAULT_EMBEDDING_BATCH_SIZE=8`, `enable_cpu_mem_arena=True` / `enable_mem_pattern=True`, `MINDVAULT_EMBEDDING_INTRA_OP_THREADS=4`, Celery `--concurrency=1`, `mem_limit: 2g` on `worker` (keeps peak total Compose stack memory around `1.08 GiB`, well within the `4 GB` budget on a `6.2 GB` Docker host).
+- **Continuation & timeout budgets:**
+  - `MINDVAULT_MAX_EMBEDDING_SECONDS=300` (per-task slice budget before releasing lease and re-dispatching a continuation without consuming an attempt)
+  - `MINDVAULT_MAX_EMBEDDING_TOTAL_SECONDS=7200` (cumulative wall-clock cap → permanent `EMBEDDING_TIMEOUT`)
+  - `MINDVAULT_MAX_EMBEDDING_CONTINUATIONS=30` (maximum continuations per job → permanent `EMBEDDING_TIMEOUT`)
+  - `run_ingestion_job`: `soft_time_limit=480`, `time_limit=540`; Valkey `visibility_timeout=3600`
+- **Variance note:** Run-to-run batch latency showed noticeable variance across repeated identical runs (for example `6.91 s–21.77 s` on 16×512 and `3.29 s–5.49 s` on 8×512). The root cause of this variance is **unexplained**; timeouts and lease heartbeats are sized conservatively so occasional slower batches do not cause false lease expiry.
