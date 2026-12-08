@@ -8,7 +8,7 @@ This document records the approved Phase 3 architecture decisions, invariants, a
 - **Weight handling:** Fetched at Docker image build time with SHA-256 verification; **never committed to Git**, **never downloaded at runtime or in CI**.
 - **Query instruction prefix:** Apply the BGE query prefix (`"Represent this sentence for searching relevant passages: "`) to **queries only**, never to stored passages/chunks. Make the prefix configurable and measure with vs without it in 3.4.
 - **Ingestion pipeline:** Embedding runs as a dedicated `embedding` stage inside the ingestion job **before** the atomic version swap, so a document becomes `ready` only when it is searchable and a failed reprocess keeps the previous active version readable and searchable.
-- **Worker lifecycle:** Load the embedding model once per Celery worker process (lazy singleton per process); account for cold-start cost when tuning `worker_max_tasks_per_child`.
+- **Worker lifecycle:** Load the embedding model once per Celery worker process (lazy singleton per process); account for cold-start cost when tuning `worker_max_tasks_per_child`. With Celery `--concurrency=1`, periodic maintenance tasks (`reap_stale_ingestion_jobs`, `cleanup_storage_and_deleted_docs`) do not run while a long embedding job occupies the worker slot (expired Beat tasks are discarded by their `expires` option); moving maintenance tasks to a separate queue/worker is a planned follow-up.
 - **Testing & CI:** Host `pytest` uses a clearly named deterministic 384-d unit-norm `DeterministicFakeEmbedder` so CI never downloads weights; E2E runs against the built Docker image with a real-model golden-vector parity test (within tolerance).
 
 ## Milestones

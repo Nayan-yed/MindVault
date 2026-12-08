@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 
 _ACTIVE_JOB_CONSTRAINT = "uq_ingestion_jobs_document_active"
 _VERIFY_CHUNK_SIZE = 65_536
+_EMBEDDING_PROGRESS_LOG_EVERY_N_BATCHES = 5
 
 
 class JobDispatcher(Protocol):
@@ -152,7 +153,14 @@ async def create_ingestion_job(
             )
         )
     ).scalar_one()
-    next_version = max(int(max_job_version), int(doc.active_version or 0)) + 1
+    max_chunk_version = (
+        await session.execute(
+            select(func.coalesce(func.max(Chunk.version), 0)).where(Chunk.document_id == doc.id)
+        )
+    ).scalar_one()
+    next_version = (
+        max(int(max_job_version), int(max_chunk_version), int(doc.active_version or 0)) + 1
+    )
 
     job = IngestionJob(
         document_id=doc.id,
@@ -1125,6 +1133,34 @@ def execute_ingestion_job(
         )
         return "skipped"
 
+    job_started_mono = time.monotonic()
+    log_ctx = {"job_id": str(claimed.id), "document_id": str(claimed.document_id)}
+    total_chunks_logged: int | None = None
+    embedded_so_far_logged = 0
+
+    def _finish(outcome: str, *, error_code: str | None = None) -> str:
+        extra: dict[str, object] = {
+            **log_ctx,
+            "outcome": outcome,
+            "elapsed_seconds": round(time.monotonic() - job_started_mono, 2),
+            "embedded_chunks": embedded_so_far_logged,
+            "total_chunks": total_chunks_logged,
+        }
+        if error_code is not None:
+            extra["error_code"] = error_code
+        logger.info("Ingestion job finished", extra=extra)
+        return outcome
+
+    logger.info(
+        "Ingestion job started",
+        extra={
+            **log_ctx,
+            "version": claimed.version,
+            "attempt_count": claimed.attempt_count,
+            "continuation_count": claimed.continuation_count,
+        },
+    )
+
     with session_factory() as session:
         doc = session.execute(
             select(Document).where(Document.id == claimed.document_id)
@@ -1132,13 +1168,17 @@ def execute_ingestion_job(
 
     if doc is None or doc.deleted_at is not None:
         with session_factory() as session:
-            return complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
+            return _finish(
+                complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
+            )
 
     try:
         if process_fn is not None:
             process_fn(doc, claimed)
             with session_factory() as session:
-                return complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
+                return _finish(
+                    complete_job(session, job_id=claimed.id, lease_token=claimed.lease_token)
+                )
 
         from app.ingestion.chunker import chunk_document
         from app.ingestion.cleaner import clean_extracted_document
@@ -1153,7 +1193,8 @@ def execute_ingestion_job(
                 lease_token=claimed.lease_token,
                 stage="extracting",
             ):
-                return "lease_lost"
+                return _finish("lease_lost")
+        logger.info("Ingestion stage transition", extra={**log_ctx, "stage": "extracting"})
         extracted = extract_document(file_path, doc.mime_type, settings)
 
         with session_factory() as session:
@@ -1163,7 +1204,8 @@ def execute_ingestion_job(
                 lease_token=claimed.lease_token,
                 stage="cleaning",
             ):
-                return "lease_lost"
+                return _finish("lease_lost")
+        logger.info("Ingestion stage transition", extra={**log_ctx, "stage": "cleaning"})
         cleaned = clean_extracted_document(extracted)
         if not cleaned.canonical_text.strip():
             raise PermanentIngestionError(
@@ -1178,7 +1220,8 @@ def execute_ingestion_job(
                 lease_token=claimed.lease_token,
                 stage="chunking",
             ):
-                return "lease_lost"
+                return _finish("lease_lost")
+        logger.info("Ingestion stage transition", extra={**log_ctx, "stage": "chunking"})
         draft_chunks = chunk_document(cleaned, settings)
         if not draft_chunks:
             raise PermanentIngestionError(
@@ -1201,19 +1244,34 @@ def execute_ingestion_job(
                 lease_seconds=settings.ingestion_lease_seconds,
             )
         if staging.status != "staged":
-            return staging.status
+            return _finish(staging.status)
 
         pending_chunks = staging.pending
         total_chunks = staging.total_chunks
         embedded_so_far = staging.already_embedded
+        total_chunks_logged = total_chunks
+        embedded_so_far_logged = embedded_so_far
         embedding_started_at = staging.embedding_started_at or datetime.now(UTC)
+        logger.info(
+            "Ingestion stage transition",
+            extra={
+                **log_ctx,
+                "stage": "embedding",
+                "embedded_chunks": embedded_so_far,
+                "total_chunks": total_chunks,
+                "pending_chunks": len(pending_chunks),
+            },
+        )
 
         # Sort ascending by token_count to minimize padding inside each batch.
         pending_chunks.sort(key=lambda c: (c.token_count, c.chunk_index))
         batch_size = settings.embedding_batch_size
         task_embed_started = time.monotonic()
+        chunks_in_slice = 0
 
-        for start in range(0, len(pending_chunks), batch_size):
+        for batches_in_slice, start in enumerate(
+            range(0, len(pending_chunks), batch_size), start=1
+        ):
             total_elapsed = (datetime.now(UTC) - embedding_started_at).total_seconds()
             if total_elapsed >= settings.max_embedding_total_seconds:
                 raise PermanentIngestionError(
@@ -1239,6 +1297,8 @@ def execute_ingestion_job(
                 raise TransientIngestionError("EMBEDDING_FAILED", str(exc)) from exc
 
             embedded_so_far += len(batch)
+            embedded_so_far_logged = embedded_so_far
+            chunks_in_slice += len(batch)
             try:
                 with session_factory() as session:
                     batch_status = commit_embedding_batch(
@@ -1259,9 +1319,24 @@ def execute_ingestion_job(
                 ) from exc
 
             if batch_status != "committed":
-                return batch_status
+                return _finish(batch_status)
 
             has_more_batches = (start + batch_size) < len(pending_chunks)
+            if (
+                batches_in_slice % _EMBEDDING_PROGRESS_LOG_EVERY_N_BATCHES == 0
+                or not has_more_batches
+            ):
+                slice_elapsed = max(1e-6, time.monotonic() - task_embed_started)
+                logger.info(
+                    "Embedding progress",
+                    extra={
+                        **log_ctx,
+                        "embedded_chunks": embedded_so_far,
+                        "total_chunks": total_chunks,
+                        "chunks_per_second": round(chunks_in_slice / slice_elapsed, 2),
+                    },
+                )
+
             if has_more_batches:
                 total_elapsed = (datetime.now(UTC) - embedding_started_at).total_seconds()
                 if total_elapsed >= settings.max_embedding_total_seconds:
@@ -1284,7 +1359,17 @@ def execute_ingestion_job(
                             lease_token=claimed.lease_token,
                         )
                     if not released:
-                        return "lease_lost"
+                        return _finish("lease_lost")
+                    logger.info(
+                        "Ingestion job continuing in next slice",
+                        extra={
+                            **log_ctx,
+                            "continuation_count": claimed.continuation_count + 1,
+                            "embedded_chunks": embedded_so_far,
+                            "total_chunks": total_chunks,
+                            "elapsed_seconds": round(time.monotonic() - job_started_mono, 2),
+                        },
+                    )
                     task_id = dispatch_fn(claimed.id, 0)
                     if task_id is not None:
                         with session_factory() as session:
@@ -1301,17 +1386,19 @@ def execute_ingestion_job(
                                 )
                             )
                             session.commit()
-                    return "continued"
+                    return _finish("continued")
 
         with session_factory() as session:
-            return finalize_staged_version_swap(
-                session,
-                job_id=claimed.id,
-                lease_token=claimed.lease_token,
-                extractor_name=cleaned.extractor_name,
-                extractor_version=cleaned.extractor_version,
-                cleaner_version=cleaned.cleaner_version,
-                embedding_model=active_embedder.model_name,
+            return _finish(
+                finalize_staged_version_swap(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    extractor_name=cleaned.extractor_name,
+                    extractor_version=cleaned.extractor_version,
+                    cleaner_version=cleaned.cleaner_version,
+                    embedding_model=active_embedder.model_name,
+                )
             )
     except TransientIngestionError as exc:
         if claimed.attempt_count < claimed.max_attempts:
@@ -1326,9 +1413,9 @@ def execute_ingestion_job(
             if not released:
                 logger.warning(
                     "Lost lease before releasing transient retry",
-                    extra={"job_id": str(claimed.id)},
+                    extra=log_ctx,
                 )
-                return "lease_lost"
+                return _finish("lease_lost")
             countdown = compute_retry_backoff_seconds(
                 claimed.attempt_count,
                 base_delay_seconds=settings.ingestion_retry_base_delay_seconds,
@@ -1347,34 +1434,43 @@ def execute_ingestion_job(
                         )
                     )
                     session.commit()
-            return "requeued"
+            return _finish("requeued", error_code=exc.error_code)
 
         with session_factory() as session:
-            return fail_job_permanently(
-                session,
-                job_id=claimed.id,
-                lease_token=claimed.lease_token,
+            return _finish(
+                fail_job_permanently(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    error_code="MAX_RETRIES_EXCEEDED",
+                    error_message=f"{exc.message} (exhausted {claimed.max_attempts} attempts)",
+                ),
                 error_code="MAX_RETRIES_EXCEEDED",
-                error_message=f"{exc.message} (exhausted {claimed.max_attempts} attempts)",
             )
     except PermanentIngestionError as exc:
         with session_factory() as session:
-            return fail_job_permanently(
-                session,
-                job_id=claimed.id,
-                lease_token=claimed.lease_token,
+            return _finish(
+                fail_job_permanently(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    error_code=exc.error_code,
+                    error_message=exc.message,
+                ),
                 error_code=exc.error_code,
-                error_message=exc.message,
             )
     except Exception as exc:
-        logger.exception("Unexpected error during ingestion job", extra={"job_id": str(claimed.id)})
+        logger.exception("Unexpected error during ingestion job", extra=log_ctx)
         with session_factory() as session:
-            return fail_job_permanently(
-                session,
-                job_id=claimed.id,
-                lease_token=claimed.lease_token,
+            return _finish(
+                fail_job_permanently(
+                    session,
+                    job_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    error_code="INTERNAL_ERROR",
+                    error_message=f"Unexpected ingestion failure: {type(exc).__name__}",
+                ),
                 error_code="INTERNAL_ERROR",
-                error_message=f"Unexpected ingestion failure: {type(exc).__name__}",
             )
 
 

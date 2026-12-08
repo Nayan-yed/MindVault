@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import time
 import uuid
@@ -1160,5 +1161,280 @@ def test_continuation_cap_fails_permanently_keeping_old_version_intact(
                 ).scalar_one()
                 == 0
             )
+    finally:
+        engine.dispose()  # type: ignore[attr-defined]
+
+
+async def test_reprocess_stuck_uploaded_documents_with_no_job_or_old_succeeded_job(
+    client: httpx.AsyncClient,
+    settings: Settings,
+) -> None:
+    """Stuck 'uploaded' docs with no job or only an old succeeded job can be reprocessed."""
+    reg = await client.post(
+        "/api/v1/auth/register",
+        json={"email": "stuck-reproc@example.com", "password": "StrongPassword123!"},
+        headers={"Origin": TEST_ORIGIN},
+    )
+    assert reg.status_code == 201
+    user_id = uuid.UUID(reg.json()["id"])
+
+    engine, session_factory = _sync_session_factory(str(settings.database_url))
+    try:
+        with session_factory() as session:
+            doc_no_job = Document(
+                user_id=user_id,
+                title="Legacy Uploaded Without Job",
+                original_filename="legacy1.txt",
+                mime_type="text/plain",
+                size_bytes=42,
+                sha256="1" * 64,
+                storage_key=f"u/{uuid.uuid4()}.txt",
+                status="uploaded",
+                active_version=None,
+            )
+            doc_old_succeeded = Document(
+                user_id=user_id,
+                title="Legacy Uploaded With Old Succeeded Job",
+                original_filename="legacy2.txt",
+                mime_type="text/plain",
+                size_bytes=42,
+                sha256="2" * 64,
+                storage_key=f"u/{uuid.uuid4()}.txt",
+                status="uploaded",
+                active_version=None,
+            )
+            session.add_all([doc_no_job, doc_old_succeeded])
+            session.flush()
+
+            session.add(
+                IngestionJob(
+                    document_id=doc_old_succeeded.id,
+                    user_id=user_id,
+                    version=1,
+                    status="succeeded",
+                    stage="completed",
+                    attempt_count=1,
+                    max_attempts=3,
+                    dispatch_count=1,
+                )
+            )
+            session.commit()
+            doc_no_job_id = doc_no_job.id
+            doc_old_succeeded_id = doc_old_succeeded.id
+    finally:
+        engine.dispose()  # type: ignore[attr-defined]
+
+    # 1. Legacy doc with NO jobs -> 202 with version=1; second call -> 409.
+    r1 = await client.post(
+        f"/api/v1/documents/{doc_no_job_id}/reprocess",
+        headers={"Origin": TEST_ORIGIN},
+    )
+    assert r1.status_code == 202
+    assert r1.json()["version"] == 1
+    assert r1.json()["status"] == "queued"
+
+    r1_dup = await client.post(
+        f"/api/v1/documents/{doc_no_job_id}/reprocess",
+        headers={"Origin": TEST_ORIGIN},
+    )
+    assert r1_dup.status_code == 409
+
+    # 2. Legacy doc with old succeeded v1 job -> 202 with version=2; second call -> 409.
+    r2 = await client.post(
+        f"/api/v1/documents/{doc_old_succeeded_id}/reprocess",
+        headers={"Origin": TEST_ORIGIN},
+    )
+    assert r2.status_code == 202
+    assert r2.json()["version"] == 2
+    assert r2.json()["status"] == "queued"
+
+    r2_dup = await client.post(
+        f"/api/v1/documents/{doc_old_succeeded_id}/reprocess",
+        headers={"Origin": TEST_ORIGIN},
+    )
+    assert r2_dup.status_code == 409
+
+
+def test_reprocess_swap_leaves_only_active_version_chunk_embeddings(
+    test_database_url: str,
+    tmp_path: Path,
+    sync_clean_db: None,
+) -> None:
+    """After a reprocess swap, chunk_embeddings for the doc equal its active-version chunk count."""
+    engine, session_factory = _sync_session_factory(test_database_url)
+    try:
+        settings_v1 = make_settings(
+            database_url=test_database_url,
+            upload_dir=tmp_path / "uploads",
+            chunk_target_tokens=80,
+            chunk_max_tokens=120,
+            chunk_overlap_tokens=16,
+            embedding_batch_size=4,
+        )
+        fake = DeterministicFakeEmbedder()
+        user_id, doc_id, job_v1_id = _seed_user_doc_and_job(
+            session_factory,
+            settings_v1.upload_dir,
+            text_body=_make_multichunk_text(12),
+        )
+        assert (
+            execute_ingestion_job(
+                session_factory,
+                settings_v1,
+                job_id=job_v1_id,
+                worker_id="w-swap-1",
+                dispatch_fn=lambda _j, _c: None,
+                embedder=fake,
+            )
+            == "succeeded"
+        )
+
+        with session_factory() as session:
+            v1_chunks = session.execute(
+                select(func.count(Chunk.id)).where(Chunk.document_id == doc_id, Chunk.version == 1)
+            ).scalar_one()
+            assert v1_chunks >= 5
+
+            job_v2 = IngestionJob(
+                document_id=doc_id,
+                user_id=user_id,
+                version=2,
+                status="queued",
+                stage="queued",
+                attempt_count=0,
+                max_attempts=3,
+                dispatch_count=1,
+                last_dispatched_at=datetime.now(UTC),
+            )
+            session.add(job_v2)
+            session.commit()
+            job_v2_id = job_v2.id
+
+        # Reprocess with larger target chunk size so v2 has strictly fewer chunks than v1.
+        settings_v2 = make_settings(
+            database_url=test_database_url,
+            upload_dir=tmp_path / "uploads",
+            chunk_target_tokens=420,
+            chunk_max_tokens=512,
+            chunk_overlap_tokens=32,
+            embedding_batch_size=4,
+        )
+        assert (
+            execute_ingestion_job(
+                session_factory,
+                settings_v2,
+                job_id=job_v2_id,
+                worker_id="w-swap-2",
+                dispatch_fn=lambda _j, _c: None,
+                embedder=fake,
+            )
+            == "succeeded"
+        )
+
+        with session_factory() as session:
+            doc = session.get(Document, doc_id)
+            assert doc is not None and doc.active_version == 2 and doc.status == "ready"
+            active_chunks = session.execute(
+                select(func.count(Chunk.id)).where(Chunk.document_id == doc_id, Chunk.version == 2)
+            ).scalar_one()
+            assert 1 <= active_chunks < v1_chunks
+            old_chunks = session.execute(
+                select(func.count(Chunk.id)).where(Chunk.document_id == doc_id, Chunk.version != 2)
+            ).scalar_one()
+            assert old_chunks == 0
+            total_doc_embeddings = session.execute(
+                select(func.count(ChunkEmbedding.chunk_id))
+                .join(Chunk, Chunk.id == ChunkEmbedding.chunk_id)
+                .where(Chunk.document_id == doc_id)
+            ).scalar_one()
+            assert total_doc_embeddings == active_chunks
+    finally:
+        engine.dispose()  # type: ignore[attr-defined]
+
+
+def test_worker_logging_emits_progress_and_never_logs_filename_or_text(
+    test_database_url: str,
+    tmp_path: Path,
+    sync_clean_db: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Worker INFO logs emit start, stages, progress, continuation, summary; never text/filename."""
+    engine, session_factory = _sync_session_factory(test_database_url)
+    try:
+        settings = make_settings(
+            database_url=test_database_url,
+            upload_dir=tmp_path / "uploads",
+            chunk_target_tokens=80,
+            chunk_max_tokens=120,
+            chunk_overlap_tokens=16,
+            embedding_batch_size=2,
+            max_embedding_seconds=1,
+            max_embedding_total_seconds=60,
+            max_embedding_continuations=10,
+        )
+        secret_text = "SUPER_SECRET_BODY_PHRASE_999 " + _make_multichunk_text(12)
+        _, doc_id, job_id = _seed_user_doc_and_job(
+            session_factory,
+            settings.upload_dir,
+            text_body=secret_text,
+        )
+        secret_filename = "secret-tax-return-2026.txt"
+        with session_factory() as session:
+            doc = session.get(Document, doc_id)
+            assert doc is not None
+            doc.original_filename = secret_filename
+            doc.title = secret_filename
+            session.commit()
+
+        fake = DeterministicFakeEmbedder()
+
+        class SlowFake:
+            model_name = fake.model_name
+            dimensions = fake.dimensions
+
+            def embed_passages(self, texts: Sequence[str]) -> list[list[float]]:
+                time.sleep(0.55)
+                return fake.embed_passages(texts)
+
+            def embed_query(self, text: str) -> list[float]:
+                return fake.embed_query(text)
+
+        with caplog.at_level(logging.INFO, logger="app.services.ingestion_service"):
+            status_val = "continued"
+            while status_val == "continued":
+                status_val = execute_ingestion_job(
+                    session_factory,
+                    settings,
+                    job_id=job_id,
+                    worker_id="log-worker",
+                    dispatch_fn=lambda _j, _c: "t-next",
+                    embedder=SlowFake(),
+                )
+        assert status_val == "succeeded"
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert "Ingestion job started" in messages
+        assert "Ingestion stage transition" in messages
+        assert "Embedding progress" in messages
+        assert "Ingestion job continuing in next slice" in messages
+        assert "Ingestion job finished" in messages
+
+        # Verify required structured fields and strict absence of filename/text.
+        for rec in caplog.records:
+            assert getattr(rec, "job_id", None) == str(job_id)
+            assert getattr(rec, "document_id", None) == str(doc_id)
+            rendered = f"{rec.getMessage()} {rec.__dict__}"
+            assert secret_filename not in rendered
+            assert "SUPER_SECRET_BODY_PHRASE_999" not in rendered
+
+        progress_recs = [r for r in caplog.records if r.getMessage() == "Embedding progress"]
+        assert progress_recs
+        assert hasattr(progress_recs[0], "embedded_chunks")
+        assert hasattr(progress_recs[0], "total_chunks")
+        assert hasattr(progress_recs[0], "chunks_per_second")
+
+        finish_recs = [r for r in caplog.records if r.getMessage() == "Ingestion job finished"]
+        assert finish_recs
+        assert hasattr(finish_recs[-1], "elapsed_seconds")
     finally:
         engine.dispose()  # type: ignore[attr-defined]
