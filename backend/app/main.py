@@ -5,6 +5,7 @@ create apps with different configuration (e.g. an unreachable database), and
 importing this module has no side effects such as opening DB connections.
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -12,6 +13,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.adapters.storage import LocalFileStorage
+from app.adapters.vector_store import PgVectorStore
 from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
@@ -56,6 +58,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.rate_limiter = InMemoryRateLimiter(max_keys=settings.rate_limit_max_keys)
     app.state.storage = LocalFileStorage(settings.upload_dir)
     app.state.dispatcher = CeleryJobDispatcher(settings.redis_url)
+    app.state.vector_store = PgVectorStore()
+    app.state.query_embed_semaphore = asyncio.Semaphore(settings.query_embedding_max_concurrency)
 
     register_exception_handlers(app)
     # Middleware order: last added is outermost.

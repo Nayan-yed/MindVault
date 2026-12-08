@@ -21,10 +21,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import and_, bindparam, exists, func, select, text
-from sqlalchemy.dialects.postgresql import ARRAY, TEXT, UUID
+from sqlalchemy import and_, exists, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.adapters.vector_store import PgVectorStore, VectorRecord
 from app.core.config import Settings
 from app.ingestion.embeddings import (
     Embedder,
@@ -64,43 +64,6 @@ class _ChunkToEmbed:
     content: str
     content_hash: str
     token_count: int
-
-
-_INSERT_FROM_CHUNKS_SQL = text(
-    """
-    INSERT INTO chunk_embeddings (chunk_id, model, user_id, content_hash, embedding, created_at)
-    SELECT
-        c.id,
-        :model,
-        c.user_id,
-        c.content_hash,
-        v.embedding::vector(384),
-        :created_at
-    FROM chunks AS c
-    JOIN unnest(
-        CAST(:ids AS uuid[]),
-        CAST(:hashes AS text[]),
-        CAST(:embeddings AS text[])
-    ) AS v(chunk_id, content_hash, embedding)
-        ON c.id = v.chunk_id
-    WHERE c.id = ANY(CAST(:ids AS uuid[]))
-      AND c.document_id = :document_id
-      AND c.version = :active_version
-      AND c.content_hash = v.content_hash
-    ON CONFLICT (chunk_id, model) DO UPDATE
-    SET content_hash = EXCLUDED.content_hash,
-        embedding = EXCLUDED.embedding,
-        created_at = EXCLUDED.created_at
-    """
-).bindparams(
-    bindparam("ids", type_=ARRAY(UUID(as_uuid=True))),
-    bindparam("hashes", type_=ARRAY(TEXT)),
-    bindparam("embeddings", type_=ARRAY(TEXT)),
-)
-
-
-def _format_vector_literal(vector: Sequence[float]) -> str:
-    return "[" + ",".join(f"{val:.9g}" for val in vector) + "]"
 
 
 def _find_candidate_documents(
@@ -296,21 +259,26 @@ def backfill_missing_embeddings(
                     skipped_version_changed += 1
                     break
 
-                result = session.execute(
-                    _INSERT_FROM_CHUNKS_SQL,
-                    {
-                        "model": model_name,
-                        "created_at": datetime.now(UTC),
-                        "ids": [c.id for c in batch],
-                        "hashes": [c.content_hash for c in batch],
-                        "embeddings": [_format_vector_literal(v) for v in vectors],
-                        "document_id": cand.document_id,
-                        "active_version": cand.active_version,
-                    },
+                records = [
+                    VectorRecord(
+                        chunk_id=c.id,
+                        model=model_name,
+                        user_id=cand.user_id,
+                        content_hash=c.content_hash,
+                        embedding=v,
+                    )
+                    for c, v in zip(batch, vectors, strict=True)
+                ]
+                inserted = PgVectorStore().upsert_for_active_version(
+                    session,
+                    document_id=cand.document_id,
+                    active_version=cand.active_version,
+                    model=model_name,
+                    records=records,
+                    now=datetime.now(UTC),
                 )
                 session.commit()
-                rowcount = getattr(result, "rowcount", 0)
-                embedded_chunks += max(0, int(rowcount or 0))
+                embedded_chunks += inserted
 
     return BackfillReport(
         scanned_documents=len(candidates),

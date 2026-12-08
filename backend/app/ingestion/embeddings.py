@@ -17,8 +17,8 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
+import threading
 from collections.abc import Sequence
-from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
 
@@ -286,32 +286,66 @@ class DeterministicFakeEmbedder:
         return vector
 
 
-@lru_cache(maxsize=4)
-def _cached_onnx_embedder(
+_EMBEDDER_LOCK = threading.Lock()
+_EMBEDDER_CACHE: dict[tuple[str, str, int, str], OnnxBgeEmbedder] = {}
+
+
+def clear_embedder_cache() -> None:
+    """Clear the process-wide ONNX embedder cache (intended for tests)."""
+    with _EMBEDDER_LOCK:
+        _EMBEDDER_CACHE.clear()
+
+
+def _get_or_load_onnx_embedder(
     model_dir: str,
     model_name: str,
     intra_op_threads: int,
     query_prefix: str,
 ) -> OnnxBgeEmbedder:
-    """Load the ONNX Runtime session once per worker process."""
-    return OnnxBgeEmbedder(
-        model_dir=Path(model_dir),
-        model_name=model_name,
-        intra_op_threads=intra_op_threads,
-        query_prefix=query_prefix,
-    )
+    """Load the ONNX Runtime session once per process under a lock; never cache failures."""
+    key = (model_dir, model_name, intra_op_threads, query_prefix)
+    cached = _EMBEDDER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with _EMBEDDER_LOCK:
+        cached = _EMBEDDER_CACHE.get(key)
+        if cached is not None:
+            return cached
+        instance = OnnxBgeEmbedder(
+            model_dir=Path(model_dir),
+            model_name=model_name,
+            intra_op_threads=intra_op_threads,
+            query_prefix=query_prefix,
+        )
+        _EMBEDDER_CACHE[key] = instance
+        return instance
 
 
 def get_embedder(settings: Settings) -> Embedder:
-    """Return the process-wide embedder configured by ``settings``."""
+    """Return the process-wide worker embedder configured by ``settings``."""
     if settings.embedding_backend == "fake":
         return DeterministicFakeEmbedder(
             model_name=settings.embedding_model_name,
             query_prefix=settings.embedding_query_prefix,
         )
-    return _cached_onnx_embedder(
+    return _get_or_load_onnx_embedder(
         str(settings.embedding_model_dir),
         settings.embedding_model_name,
         settings.embedding_intra_op_threads,
+        settings.embedding_query_prefix,
+    )
+
+
+def get_query_embedder(settings: Settings) -> Embedder:
+    """Return the process-wide API query embedder using ``query_embedding_threads``."""
+    if settings.embedding_backend == "fake":
+        return DeterministicFakeEmbedder(
+            model_name=settings.embedding_model_name,
+            query_prefix=settings.embedding_query_prefix,
+        )
+    return _get_or_load_onnx_embedder(
+        str(settings.embedding_model_dir),
+        settings.embedding_model_name,
+        settings.query_embedding_threads,
         settings.embedding_query_prefix,
     )

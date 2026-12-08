@@ -34,6 +34,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.adapters.vector_store import PgVectorStore, VectorRecord
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.ingestion.embeddings import (
@@ -561,9 +562,10 @@ def _delete_staged_version_chunks(
     version: int,
     active_version: int | None,
 ) -> None:
-    """Delete staged chunks (and cascading embeddings) for a non-active failed/cancelled version."""
+    """Delete staged chunks (and embeddings via VectorStore) for a failed/cancelled version."""
     if active_version is not None and active_version == version:
         return
+    PgVectorStore().delete_by_document(session, document_id=document_id, version=version)
     session.execute(delete(Chunk).where(Chunk.document_id == document_id, Chunk.version == version))
 
 
@@ -767,27 +769,17 @@ def commit_embedding_batch(
         return "lease_lost"
 
     if batch_items:
-        values = [
-            {
-                "chunk_id": chunk.id,
-                "model": model_name,
-                "user_id": user_id,
-                "content_hash": chunk.content_hash,
-                "embedding": vector,
-                "created_at": ts,
-            }
+        records = [
+            VectorRecord(
+                chunk_id=chunk.id,
+                model=model_name,
+                user_id=user_id,
+                content_hash=chunk.content_hash,
+                embedding=vector,
+            )
             for chunk, vector in batch_items
         ]
-        stmt = pg_insert(ChunkEmbedding).values(values)
-        stmt = stmt.on_conflict_do_update(
-            index_elements=[ChunkEmbedding.chunk_id, ChunkEmbedding.model],
-            set_={
-                "content_hash": stmt.excluded.content_hash,
-                "embedding": stmt.excluded.embedding,
-                "created_at": stmt.excluded.created_at,
-            },
-        )
-        session.execute(stmt)
+        PgVectorStore().upsert(session, records=records, now=ts)
 
     job.embedded_chunks = embedded_chunks
     job.total_chunks = total_chunks
