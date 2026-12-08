@@ -23,6 +23,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.adapters.vector_store import PgVectorStore
 from app.core.config import Settings
 from app.models.chunk import Chunk
 from app.models.document import Document
@@ -80,6 +81,7 @@ def cleanup_deleted_and_orphaned_files(
         )
         for doc in eligible_docs:
             _safe_unlink(base, doc.storage_key)
+            PgVectorStore().delete_by_document(session, document_id=doc.id)
             removed_ids = (
                 session.execute(
                     delete(Chunk).where(Chunk.document_id == doc.id).returning(Chunk.id)

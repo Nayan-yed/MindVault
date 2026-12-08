@@ -76,6 +76,13 @@ class Settings(BaseSettings):
     # Maximum number of continuations per job before permanent EMBEDDING_TIMEOUT.
     max_embedding_continuations: int = Field(default=30, ge=0)
 
+    # --- Search & API query embedding ---
+    query_embedding_threads: int = Field(default=2, ge=1, le=32)
+    query_embedding_max_concurrency: int = Field(default=2, ge=1, le=16)
+    hnsw_ef_search: int = Field(default=64, ge=1, le=1000)
+    hnsw_max_scan_tuples: int = Field(default=20_000, ge=1_000, le=1_000_000)
+    hnsw_iterative_scan: Literal["relaxed_order", "strict_order", "off"] = "relaxed_order"
+
     # --- Storage cleanup (soft-deleted purge & orphan sweep) ---
     soft_delete_grace_seconds: int = Field(default=86_400, ge=0)
     orphan_file_min_age_seconds: int = Field(default=3_600, ge=0)
