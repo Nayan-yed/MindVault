@@ -22,6 +22,39 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+function Invoke-Utf8JsonPost {
+    param(
+        [string]$Uri,
+        [hashtable]$Headers,
+        [string]$Body,
+        [Microsoft.PowerShell.Commands.WebRequestSession]$WebSession,
+        [switch]$CreateSession
+    )
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+    $params = @{
+        Method          = "Post"
+        Uri             = $Uri
+        Headers         = $Headers
+        ContentType     = "application/json; charset=utf-8"
+        Body            = $bodyBytes
+        UseBasicParsing = $true
+    }
+    if ($CreateSession) {
+        $resp = Invoke-WebRequest @params -SessionVariable newSession
+        $jsonText = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
+        return [PSCustomObject]@{
+            Data    = ($jsonText | ConvertFrom-Json)
+            Session = $newSession
+        }
+    }
+    else {
+        $resp = Invoke-WebRequest @params -WebSession $WebSession
+        $jsonText = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
+        return ($jsonText | ConvertFrom-Json)
+    }
+}
 
 $email = Read-Host "Email"
 $securePass = Read-Host "Password" -AsSecureString
@@ -37,18 +70,17 @@ finally {
 }
 
 $headers = @{
-    "Origin"       = $Origin
-    "Content-Type" = "application/json"
+    "Origin" = $Origin
 }
 
-$session = $null
-$loginResp = Invoke-RestMethod `
-    -Method Post `
+$loginResult = Invoke-Utf8JsonPost `
     -Uri "$($BaseUrl.TrimEnd('/'))/api/v1/auth/login" `
     -Headers $headers `
     -Body $loginBody `
-    -SessionVariable session
+    -CreateSession
 $loginBody = $null
+$loginResp = $loginResult.Data
+$session = $loginResult.Session
 
 Write-Host "Authenticated as $($loginResp.email)." -ForegroundColor Green
 
@@ -67,8 +99,7 @@ foreach ($q in $Queries) {
             top_k = $TopK
         } | ConvertTo-Json -Compress
 
-        $resp = Invoke-RestMethod `
-            -Method Post `
+        $resp = Invoke-Utf8JsonPost `
             -Uri "$($BaseUrl.TrimEnd('/'))/api/v1/search" `
             -Headers $headers `
             -Body $searchBody `
