@@ -4,9 +4,11 @@
 
 .DESCRIPTION
     Prompts for email and password (SecureString; never stored or logged), logs in with
-    the required Origin header, ensures cloud LLM consent is enabled on the account
-    (unless -SkipConsent is passed), creates a conversation, sends each question argument,
-    and prints the verdict, status, answer, and citation document titles/pages locally.
+    the required Origin header, checks GET /api/v1/users/me for llm_cloud_consent (never
+    enabling it silently: if not already true, explains that document excerpts are sent to
+    Google's free tier and requires typing 'yes' before enabling; never alters an existing
+    true setting), creates a conversation, sends each question argument, and prints the
+    verdict, status, answer, and citation document titles/pages locally.
 
 .EXAMPLE
     .\backend\scripts\rag_smoke.ps1 "What are the main topics in module 3?"
@@ -16,7 +18,6 @@
 param(
     [string]$BaseUrl = "http://127.0.0.1:3000",
     [string]$Origin = "http://localhost:3000",
-    [switch]$SkipConsent,
     [Parameter(Mandatory = $true, Position = 0, ValueFromRemainingArguments = $true)]
     [string[]]$Questions
 )
@@ -91,7 +92,30 @@ $session = $loginResult.Session
 
 Write-Host "Authenticated as $($loginResp.email)." -ForegroundColor Green
 
-if (-not $SkipConsent) {
+$me = Invoke-Utf8JsonRequest `
+    -Method "Get" `
+    -Uri "$base/api/v1/users/me" `
+    -Headers $headers `
+    -WebSession $session
+
+$hasConsent = $false
+if ($null -ne $me.settings -and ($me.settings.PSObject.Properties.Name -contains "llm_cloud_consent")) {
+    $hasConsent = ($me.settings.llm_cloud_consent -eq $true)
+}
+
+if ($hasConsent) {
+    Write-Host "Cloud LLM consent is already enabled on this account (unchanged)." -ForegroundColor DarkGray
+}
+else {
+    Write-Host ""
+    Write-Host "NOTICE: Answering questions sends retrieved excerpts of your documents to Google's free-tier Gemini API." -ForegroundColor Yellow
+    Write-Host "Cloud LLM consent (llm_cloud_consent) is currently not enabled on your account." -ForegroundColor Yellow
+    $confirm = Read-Host "Type 'yes' to enable llm_cloud_consent and continue (anything else cancels)"
+    if ($confirm -cne "yes") {
+        Write-Host "Cancelled. Your account settings were not modified." -ForegroundColor Red
+        exit 1
+    }
+
     $consentBody = @{ llm_cloud_consent = $true } | ConvertTo-Json -Compress
     $null = Invoke-Utf8JsonRequest `
         -Method "Patch" `
@@ -99,7 +123,7 @@ if (-not $SkipConsent) {
         -Headers $headers `
         -Body $consentBody `
         -WebSession $session
-    Write-Host "Cloud LLM consent confirmed (llm_cloud_consent=true)." -ForegroundColor DarkGray
+    Write-Host "Cloud LLM consent enabled (llm_cloud_consent=true)." -ForegroundColor Green
 }
 
 $conv = Invoke-Utf8JsonRequest `

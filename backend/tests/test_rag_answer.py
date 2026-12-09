@@ -711,3 +711,124 @@ async def test_rag_no_db_transaction_held_across_llm_call(
         )
         assert resp.status_code == 201
         assert pool_provider.checked_out_during_generate == [0]
+
+
+@pytest.mark.asyncio
+async def test_rag_daily_slot_released_on_provider_error_503_and_429(
+    tmp_path: Path, db_session: AsyncSession
+) -> None:
+    """503, 429 rate-limit, and 429 daily-quota errors release the reserved daily slot."""
+    app = create_app(make_settings(upload_dir=tmp_path / "uploads", llm_user_daily_limit=1))
+    async for client in _client_for(app):
+        user_id = await _register(client, "slot-release@example.com")
+        await _seed_indexed_document(
+            db_session,
+            user_id=user_id,
+            title="Retryable Errors",
+            sha_char="7",
+            chunks_spec=[("Transient upstream errors should not burn a user's daily cap.", 1, 1)],
+        )
+        conv_id = await _create_conversation(client)
+
+        for exc, expected_http in (
+            (LLMUnavailableError(), 503),
+            (LLMRateLimitedError(retry_after_seconds=15), 429),
+            (LLMDailyQuotaExhaustedError(), 429),
+        ):
+            app.state.llm_provider = _ErrorProvider(exc)
+            failed = await client.post(
+                f"/api/v1/conversations/{conv_id}/messages",
+                json={"content": "Should errors consume my slot?"},
+                headers={"Origin": TEST_ORIGIN},
+            )
+            assert failed.status_code == expected_http
+
+        # All 3 failed attempts released their slot, so 1 real answer still succeeds.
+        app.state.llm_provider = _RecordingFakeProvider(
+            fixed_response="VERDICT: ANSWERABLE\nTransient errors do not burn your cap [c1]."
+        )
+        ok = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"content": "Now succeed using the single daily slot."},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert ok.status_code == 201
+        assert ok.json()["assistant_message"]["status"] == "complete"
+
+        # Now the single slot is consumed -> next call hits per-user daily cap.
+        capped = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"content": "Should be capped now."},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert capped.status_code == 429
+        assert capped.json()["error"]["code"] == "llm_user_daily_limit_reached"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "provider_factory", "expected_first_http"),
+    [
+        (
+            "complete",
+            lambda: _RecordingFakeProvider(
+                fixed_response="VERDICT: ANSWERABLE\nComplete answer [c1]."
+            ),
+            201,
+        ),
+        (
+            "truncated",
+            lambda: _ErrorProvider(LLMOutputTruncatedError()),
+            502,
+        ),
+        (
+            "malformed",
+            lambda: _RecordingFakeProvider(fixed_response="No verdict line here."),
+            201,
+        ),
+        (
+            "refused-after-call",
+            lambda: _RecordingFakeProvider(
+                fixed_response="VERDICT: UNANSWERABLE\nNot enough info in the passages."
+            ),
+            201,
+        ),
+    ],
+)
+async def test_rag_daily_slot_kept_on_processed_outcomes(
+    tmp_path: Path,
+    db_session: AsyncSession,
+    outcome: str,
+    provider_factory: object,
+    expected_first_http: int,
+) -> None:
+    """Complete, truncated, malformed, and refused-after-call outcomes keep the daily slot."""
+    assert callable(provider_factory)
+    app = create_app(make_settings(upload_dir=tmp_path / "uploads", llm_user_daily_limit=1))
+    async for client in _client_for(app):
+        user_id = await _register(client, f"slot-keep-{outcome}@example.com")
+        await _seed_indexed_document(
+            db_session,
+            user_id=user_id,
+            title="Processed Outcomes",
+            sha_char="8",
+            chunks_spec=[("Processed LLM responses consume one daily slot.", 1, 1)],
+        )
+        conv_id = await _create_conversation(client)
+        app.state.llm_provider = provider_factory()
+
+        first = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"content": "Consume the single daily slot."},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert first.status_code == expected_first_http
+
+        # The daily slot was kept -> second call must be rejected with 429.
+        second = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"content": "Second call should be capped."},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert second.status_code == 429
+        assert second.json()["error"]["code"] == "llm_user_daily_limit_reached"

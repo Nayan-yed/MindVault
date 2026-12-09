@@ -39,12 +39,12 @@ from app.adapters.llm import (
     create_llm_provider,
     parse_verdict_response,
     record_daily_llm_tokens,
+    release_daily_llm_call,
     require_llm_consent,
     reserve_daily_llm_call,
 )
 from app.adapters.vector_store import PgVectorStore
 from app.core.config import Settings
-from app.core.errors import AppError
 from app.models.chunk import Chunk
 from app.models.conversation import DEFAULT_CONVERSATION_TITLE
 from app.models.document import Document
@@ -392,9 +392,15 @@ async def answer_in_conversation(
         filters=filters,
     )
 
-    # Zero-context short-circuit: refuse deterministically without calling the LLM.
+    # Zero-context short-circuit: release reserved slot and refuse without calling the LLM.
     if not passages:
         async with session_factory() as session:
+            await release_daily_llm_call(
+                session,
+                user_id=user.id,
+                usage_day=usage_day,
+                model=active_provider.model_name,
+            )
             assistant_msg = Message(
                 conversation_id=conversation_id,
                 user_id=user.id,
@@ -438,6 +444,7 @@ async def answer_in_conversation(
     try:
         llm_resp = await active_provider.generate(llm_req)
     except LLMOutputTruncatedError:
+        # Output was processed and truncated -> keep the reserved daily call slot.
         async with session_factory() as session:
             session.add(
                 Message(
@@ -453,8 +460,15 @@ async def answer_in_conversation(
             )
             await session.commit()
         raise
-    except AppError:
+    except Exception:
+        # Provider returned no processed answer (503, 429, timeout, network error) -> release slot.
         async with session_factory() as session:
+            await release_daily_llm_call(
+                session,
+                user_id=user.id,
+                usage_day=usage_day,
+                model=active_provider.model_name,
+            )
             session.add(
                 Message(
                     conversation_id=conversation_id,
