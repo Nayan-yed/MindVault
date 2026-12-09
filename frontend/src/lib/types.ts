@@ -108,3 +108,37 @@ export interface ApiErrorEnvelope {
     details?: Record<string, unknown> | Array<Record<string, unknown>>;
   };
 }
+
+export type SearchMode = "vector" | "keyword";
+
+export interface SearchFilters {
+  document_ids?: string[];
+  collection_id?: string;
+  page_start?: number;
+  page_end?: number;
+}
+
+export interface SearchRequest {
+  query: string;
+  mode: SearchMode;
+  top_k: number;
+  filters?: SearchFilters;
+}
+
+export interface SearchResultItem {
+  chunk_id: string;
+  document_id: string;
+  document_title: string;
+  page_start: number | null;
+  page_end: number | null;
+  char_start: number;
+  char_end: number;
+  score: number;
+  snippet: string;
+}
+
+export interface SearchResponse {
+  mode: SearchMode;
+  total_returned: number;
+  items: SearchResultItem[];
+}

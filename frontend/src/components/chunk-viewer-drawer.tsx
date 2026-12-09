@@ -11,12 +11,18 @@ interface ChunkViewerDrawerProps {
   doc: DocumentItem;
   onClose: () => void;
   returnFocusTo: HTMLElement | null;
+  resultPage?: number | null;
 }
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-export function ChunkViewerDrawer({ doc, onClose, returnFocusTo }: ChunkViewerDrawerProps) {
+export function ChunkViewerDrawer({
+  doc,
+  onClose,
+  returnFocusTo,
+  resultPage = null,
+}: ChunkViewerDrawerProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const loadedVersionRef = useRef<number | null>(null);
@@ -196,6 +202,15 @@ export function ChunkViewerDrawer({ doc, onClose, returnFocusTo }: ChunkViewerDr
 
         <div className="flex flex-1 flex-col gap-3 overflow-y-auto px-5 py-4">
           <ErrorBanner message={error} onDismiss={() => setError(null)} />
+
+          {resultPage !== null && resultPage >= 1 ? (
+            <p
+              data-testid="chunk-viewer-result-page"
+              className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+            >
+              Result was on page {resultPage}.
+            </p>
+          ) : null}
 
           {notice ? (
             <p
