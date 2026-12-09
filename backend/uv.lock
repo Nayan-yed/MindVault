@@ -644,6 +644,7 @@ dependencies = [
     { name = "celery" },
     { name = "email-validator" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "lxml" },
     { name = "markdown-it-py" },
     { name = "numpy" },
@@ -664,7 +665,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -679,6 +679,7 @@ requires-dist = [
     { name = "celery", specifier = ">=5.7.0" },
     { name = "email-validator", specifier = "==2.4.0" },
     { name = "fastapi", specifier = "==0.165.1" },
+    { name = "httpx", specifier = "==0.29.0" },
     { name = "lxml", specifier = ">=6.2.1" },
     { name = "markdown-it-py", specifier = ">=4.3.0" },
     { name = "numpy", specifier = ">=2.0.0" },
@@ -699,7 +700,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = "==0.29.0" },
     { name = "mypy", specifier = "==2.4.1" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "pytest-asyncio", specifier = "==1.5.0" },

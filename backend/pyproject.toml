@@ -13,6 +13,7 @@ dependencies = [
     "celery>=5.7.0",
     "email-validator==2.4.0",
     "fastapi==0.165.1",
+    "httpx==0.29.0",
     "lxml>=6.2.1",
     "markdown-it-py>=4.3.0",
     "numpy>=2.0.0",
@@ -33,7 +34,6 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "httpx==0.29.0",
     "mypy==2.4.1",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",

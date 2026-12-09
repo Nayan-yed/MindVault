@@ -10,6 +10,7 @@ from app.models.collection import Collection
 from app.models.collection_document import CollectionDocument
 from app.models.document import Document
 from app.models.ingestion_job import IngestionJob
+from app.models.llm_daily_usage import LlmDailyUsage
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
 
@@ -20,6 +21,7 @@ __all__ = [
     "CollectionDocument",
     "Document",
     "IngestionJob",
+    "LlmDailyUsage",
     "RefreshToken",
     "User",
 ]
