@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, PostgresDsn, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, PostgresDsn, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -84,6 +84,33 @@ class Settings(BaseSettings):
     hnsw_max_scan_tuples: int = Field(default=20_000, ge=1_000, le=1_000_000)
     hnsw_iterative_scan: Literal["relaxed_order", "strict_order", "off"] = "relaxed_order"
 
+    # --- LLM provider & quota pacing (Phase 4) ---
+    llm_provider: Literal["gemini", "fake"] = "gemini"
+    llm_model: str = "gemma-4-31b-it"
+    # Explicit opt-in only (never silent fallback between models).
+    llm_fallback_model: str | None = None
+    gemini_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MINDVAULT_GEMINI_API_KEY", "GEMINI_API_KEY"),
+    )
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    llm_timeout_seconds: float = Field(default=60.0, gt=0)
+    # Client-side RPM/TPM pacing defaults tuned for Gemma 4 31B free tier (30 RPM / 16K TPM).
+    llm_rpm_limit: int = Field(default=30, ge=1)
+    llm_tpm_limit: int = Field(default=16_000, ge=1_000)
+    # Optional thinkingConfig knobs (mutually exclusive: Gemini 3 uses thinkingLevel;
+    # Gemini 2.5 uses thinkingBudget). Left None by default so non-thinking models
+    # (e.g., Gemma) receive no thinkingConfig field.
+    llm_thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] | None = None
+    llm_thinking_budget: int | None = Field(default=None, ge=0)
+    # Extra output token reserve for TPM pacing to cover hidden thinking tokens.
+    llm_thinking_token_reserve: int = Field(default=256, ge=0)
+    # Bounded retries for transient 503/timeouts on non-streaming calls only (never 429).
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
+    # Per-user daily call cap in PostgreSQL (aligned to Pacific midnight).
+    llm_user_daily_limit: int = Field(default=20, ge=1)
+    llm_quota_timezone: str = "America/Los_Angeles"
+
     # --- Storage cleanup (soft-deleted purge & orphan sweep) ---
     soft_delete_grace_seconds: int = Field(default=86_400, ge=0)
     orphan_file_min_age_seconds: int = Field(default=3_600, ge=0)
@@ -134,10 +161,16 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _reject_fake_embedder_outside_dev_or_test(self) -> "Settings":
+    def _reject_fake_backends_outside_dev_or_test(self) -> "Settings":
         if self.embedding_backend == "fake" and self.environment not in ("development", "test"):
             raise ValueError(
                 "MINDVAULT_EMBEDDING_BACKEND=fake is only allowed in development or test"
+            )
+        if self.llm_provider == "fake" and self.environment not in ("development", "test"):
+            raise ValueError("MINDVAULT_LLM_PROVIDER=fake is only allowed in development or test")
+        if self.llm_thinking_level is not None and self.llm_thinking_budget is not None:
+            raise ValueError(
+                "Set at most one of MINDVAULT_LLM_THINKING_LEVEL or MINDVAULT_LLM_THINKING_BUDGET"
             )
         return self
 
