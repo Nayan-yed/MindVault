@@ -28,7 +28,7 @@ Prompts tested (purely synthetic, no user documents):
 
 | Candidate Model ID | `system_instruction` | `VERDICT:` Malformed Rate | Call A (Answerable) | Call B (Unanswerable) | Call C (`application/json`) | Prompt Token Ratio vs BGE (`123` BGE tok) |
 | :--- | :---: | :---: | :--- | :--- | :--- | :---: |
-| **`gemini-3-flash-preview`** | **Supported** | **0 / 2 (0%)** | `200 OK` · `ANSWERABLE`, cites `["c1"]` · `prompt=128`, `completion=25`, `total=231` · `2,942 ms` | `200 OK` · `UNANSWERABLE`, cites `[]` · `prompt=129`, `completion=26`, `total=232` · `3,484 ms` | `200 OK`, **`valid_json=false`** (`prompt=31`, `completion=0`, `total=128`, `11,408 ms` — see note below) | **`1.041`** (`128 / 123`) |
+| **`gemini-3-flash-preview`** | **Supported** | **0 / 2 (anecdotal)** | `200 OK` · `ANSWERABLE`, cites `["c1"]` · `prompt=128`, `completion=25`, `total=231` · `2,942 ms` | `200 OK` · `UNANSWERABLE`, cites `[]` · `prompt=129`, `completion=26`, `total=232` · `3,484 ms` | `200 OK`, **`valid_json=false`** (`prompt=31`, `completion=0`, `total=128`, `11,408 ms` — see note below) | **`1.041`** (`128 / 123`) |
 | **`gemini-2.5-flash-lite`** | Failed (`404` / net) | Unmeasured | Network error | `HTTP 404` | `HTTP 404` | Unmeasured |
 | **`gemma-4-31b-it`** | Failed (`503` / net) | Unmeasured | `HTTP 503` / timeout (2 attempts) | `HTTP 503` / timeout (2 attempts) | `HTTP 503` / timeout (2 attempts) | Unmeasured (upstream 503) |
 
@@ -36,14 +36,17 @@ Prompts tested (purely synthetic, no user documents):
 
 ## 3. Key Findings & Impact on Phase 4
 
-1. **`gemini-3-flash-preview` supports `system_instruction` and followed the `VERDICT:` + `[c1]` format cleanly (0/2 malformed):**
+1. **`gemini-3-flash-preview` supports `system_instruction` and followed the `VERDICT:` + `[c1]` format on both calls (0/2 malformed — anecdotal only at `n = 2`, not a reliable rate estimate):**
    - Correctly answered with `[c1]` on Call A and refused (`UNANSWERABLE`, `[]`) on Call B without any retries.
    - Prompt tokenization closely tracks MindVault's BGE tokenizer (**ratio `1.041`** on the synthetic prompt: `128` Gemini prompt tokens vs `123` BGE tokens).
-2. **Hidden thinking tokens matter for `max_output_tokens` and TPM pacing:**
+2. **Hidden thinking tokens matter for `max_output_tokens`, truncation, and TPM pacing:**
    - On `gemini-3-flash-preview`, `totalTokenCount` exceeded `promptTokenCount + candidatesTokenCount` by ~`77–97` tokens per call (`231 - 128 - 25 = 78` on Call A; `232 - 129 - 26 = 77` on Call B; `128 - 31 - 0 = 97` on Call C).
    - On Call C (`max_output_tokens=100` with `response_mime_type="application/json"`), thinking tokens exhausted the `100`-token output cap before any JSON text was emitted (`completion=0`, `valid_json=false`).
-   - **Design validation:** Using the streaming-compatible `VERDICT:` + `[cN]` plain-text format (not requiring JSON mode), reconciling `RateLimitPacer` against `total_tokens`, and keeping `max_output_tokens=600` (with headroom above thinking tokens) avoids truncation.
+   - **Hardening applied:**
+     - `finishReason == "MAX_TOKENS"` is mapped to `LLMOutputTruncatedError` (`502`, `code="llm_output_truncated"`) on both `generate()` and `stream()` so truncated answers are never presented as complete.
+     - `thinkingConfig` is exposed via mutually exclusive config settings (`MINDVAULT_LLM_THINKING_LEVEL` for Gemini 3 Flash `MINIMAL|LOW|MEDIUM|HIGH`, or `MINDVAULT_LLM_THINKING_BUDGET` for Gemini 2.5), plus `MINDVAULT_LLM_THINKING_TOKEN_RESERVE` (default `256`) added to TPM pacing estimates.
+     - `thinking_tokens` (`usageMetadata.thoughtsTokenCount`, with fallback `total - prompt - completion`) is recorded in `LLMResponse` and structured usage logs (counts only).
 3. **Free-tier availability is noisy (`503` on `gemma-4-31b-it`, `404` on `gemini-2.5-flash-lite`):**
-   - `gemma-4-31b-it` was listed in `/v1beta/models` but returned `HTTP 503` / connection timeouts during this spike window, so **Gemma-vs-BGE token ratio and Gemma `VERDICT:` malformed rate remain unmeasured** until the upstream endpoint recovers (no numbers were invented).
+   - **`gemma-4-31b-it` must be re-probed at another time:** it was listed in `/v1beta/models` but returned `HTTP 503` / connection timeouts during this spike window, so Gemma-vs-BGE token ratio, `system_instruction`/JSON support, and Gemma `VERDICT:` malformed rate remain **unmeasured** (no numbers were invented; no additional Gemini daily quota was spent).
    - `gemini-2.5-flash-lite` returned `HTTP 404` on `:generateContent` despite appearing in `/v1beta/models`.
-   - This reinforces why `MINDVAULT_LLM_MODEL` is strictly env-configurable, CI/E2E runs on `FakeLLMProvider`, and `GeminiProvider` maps `503`/`404`/network failures cleanly to `503 llm_unavailable` without silent model fallback.
+   - `GeminiProvider.generate()` applies bounded retries (`max_retries=2`, exponential backoff with jitter) for transient `502`/`503`/`504` and network timeouts only (never retrying `429`, never retrying streaming calls, logging `attempts` as a count only).
