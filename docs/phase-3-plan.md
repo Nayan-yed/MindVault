@@ -29,3 +29,12 @@ This document records the approved Phase 3 architecture decisions, invariants, a
   - Unanswerable (`expected: []`, `answerable: false`): report top scores separately, exclude from Recall@K / MRR.
   - Measure vector (with & without BGE query prefix) and keyword modes.
 - **3.5 (`phase-3/3.5-search-ui`):** Minimal static-shell `/search` page (plain-text rendering, no `dangerouslySetInnerHTML`) + UI hint for unindexed documents + Playwright E2E test.
+- **3.4b (`phase-3/3.4b-hybrid-eval`):** Eval-only RRF (`hybrid_rrf_k60_d50`) with paired bootstrap CIs vs `vector_prefix_auto`; **not adopted** (paired `ΔMRR@10` 95% CI `[-0.0734, +0.0957]` included zero and p95 latency was `377.79 ms > 250 ms`).
+- **3.6 (`phase-3/3.6-closeout`):** README Phase 3 documentation, [Phase 3 Exit Checklist](phase-3-exit-checklist.md), evaluation question how-to, and fresh-clone end-to-end verification.
+
+## Follow-Ups (Deferred Beyond Phase 3)
+
+1. **Separate maintenance queue for Celery Beat:** With `--concurrency=1`, long embedding jobs occupy the sole worker slot so periodic `reap_stale_ingestion_jobs` and `cleanup_storage_and_deleted_docs` tasks are discarded on expiry until the embedding finishes. Routing maintenance tasks to a dedicated lightweight queue/worker resolves this without raising embedding memory usage.
+2. **Neighbour-chunk context (`chunk_index ± 1`):** Phase 3.4b's exact `chunk_index` miss analysis showed that **5 of 5 (100%)** of `vector_prefix_auto`'s top-10 misses already retrieve an exact adjacent chunk (`chunk_index ± 1`) in the right document. Expanding retrieved chunks with adjacent neighbour context (or small windowing at RAG assembly time in Phase 4) is higher-leverage than lexical fusion.
+3. **Grow the evaluation question set to 100+ questions:** Current baseline has `60` answerable and `10` unanswerable questions (`n = 70`), leaving wide bootstrap CIs (~±8–12 pp) and too few unanswerables to calibrate any threshold. Expanding to 100+ diverse questions (including 30+ unanswerables) will tighten CIs for Phase 4 retrieval/RAG comparisons.
+4. **Answerability / grounded abstention check for Phase 4:** Unanswerable in-domain questions achieve top-1 cosine similarities up to `0.7652` (AUROC `0.6267` vs all answerable), proving a single retrieval score cutoff cannot safely abstain. Phase 4 RAG should implement LLM-level grounded verification and citation checking rather than relying on retrieval score thresholds.
