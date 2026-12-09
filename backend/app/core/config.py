@@ -98,6 +98,15 @@ class Settings(BaseSettings):
     # Client-side RPM/TPM pacing defaults tuned for Gemma 4 31B free tier (30 RPM / 16K TPM).
     llm_rpm_limit: int = Field(default=30, ge=1)
     llm_tpm_limit: int = Field(default=16_000, ge=1_000)
+    # Optional thinkingConfig knobs (mutually exclusive: Gemini 3 uses thinkingLevel;
+    # Gemini 2.5 uses thinkingBudget). Left None by default so non-thinking models
+    # (e.g., Gemma) receive no thinkingConfig field.
+    llm_thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] | None = None
+    llm_thinking_budget: int | None = Field(default=None, ge=0)
+    # Extra output token reserve for TPM pacing to cover hidden thinking tokens.
+    llm_thinking_token_reserve: int = Field(default=256, ge=0)
+    # Bounded retries for transient 503/timeouts on non-streaming calls only (never 429).
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
     # Per-user daily call cap in PostgreSQL (aligned to Pacific midnight).
     llm_user_daily_limit: int = Field(default=20, ge=1)
     llm_quota_timezone: str = "America/Los_Angeles"
@@ -159,6 +168,10 @@ class Settings(BaseSettings):
             )
         if self.llm_provider == "fake" and self.environment not in ("development", "test"):
             raise ValueError("MINDVAULT_LLM_PROVIDER=fake is only allowed in development or test")
+        if self.llm_thinking_level is not None and self.llm_thinking_budget is not None:
+            raise ValueError(
+                "Set at most one of MINDVAULT_LLM_THINKING_LEVEL or MINDVAULT_LLM_THINKING_BUDGET"
+            )
         return self
 
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import re
 import time
 import uuid
@@ -99,6 +100,15 @@ class LLMUnavailableError(AppError):
         super().__init__(message, code="llm_unavailable", status_code=503)
 
 
+class LLMOutputTruncatedError(AppError):
+    def __init__(self) -> None:
+        super().__init__(
+            "LLM output was truncated before completion (MAX_TOKENS).",
+            code="llm_output_truncated",
+            status_code=502,
+        )
+
+
 # --- Request / response / verdict data types ---
 
 
@@ -127,6 +137,7 @@ class LLMResponse:
     completion_tokens: int
     total_tokens: int
     latency_ms: float
+    thinking_tokens: int = 0
     finish_reason: str | None = None
 
 
@@ -195,8 +206,8 @@ def parse_verdict_response(raw_text: str) -> ParsedVerdictResponse:
     )
 
 
-def estimate_request_tokens(request: LLMRequest) -> int:
-    """Conservative token estimate (input + reserved output) for TPM pacing."""
+def estimate_request_tokens(request: LLMRequest, *, thinking_reserve: int = 0) -> int:
+    """Conservative token estimate (input + reserved output + thinking reserve) for TPM pacing."""
     if request.estimated_input_tokens is not None:
         input_est = max(1, request.estimated_input_tokens)
     else:
@@ -205,7 +216,7 @@ def estimate_request_tokens(request: LLMRequest) -> int:
         )
         # ~3.5 chars/token conservative upper bound for English/punctuation.
         input_est = max(1, int(total_chars / 3.5) + 32)
-    return input_est + max(1, request.max_output_tokens)
+    return input_est + max(1, request.max_output_tokens) + max(0, thinking_reserve)
 
 
 # --- Client-side RPM / TPM sliding-window pacer ---
@@ -367,10 +378,48 @@ async def record_daily_llm_tokens(
 # --- GeminiProvider (Google AI Studio REST API via httpx) ---
 
 
+_TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
+
+
 def _classify_429_error(body_text: str, retry_after_header: str | None) -> AppError:
-    lowered = body_text.lower()
-    if any(hint in lowered for hint in _DAILY_QUOTA_HINTS):
+    """Classify Google 429 RESOURCE_EXHAUSTED into daily quota vs per-minute rate limit.
+
+    Inspects structured ``error.details[].violations[].quotaId`` / ``quotaMetric``
+    first, falling back to ``error.message`` / raw body inspection.
+    """
+    quota_tokens: list[str] = []
+    try:
+        parsed = json.loads(body_text)
+    except (json.JSONDecodeError, TypeError):
+        parsed = None
+
+    if isinstance(parsed, dict):
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict):
+            details = err_obj.get("details")
+            if isinstance(details, list):
+                for detail in details:
+                    if not isinstance(detail, dict):
+                        continue
+                    violations = detail.get("violations")
+                    if isinstance(violations, list):
+                        for v in violations:
+                            if not isinstance(v, dict):
+                                continue
+                            qid = v.get("quotaId")
+                            qmetric = v.get("quotaMetric")
+                            if isinstance(qid, str):
+                                quota_tokens.append(qid.lower())
+                            if isinstance(qmetric, str):
+                                quota_tokens.append(qmetric.lower())
+            msg = err_obj.get("message")
+            if isinstance(msg, str):
+                quota_tokens.append(msg.lower())
+
+    haystack = " ".join(quota_tokens) if quota_tokens else body_text.lower()
+    if any(hint in haystack for hint in _DAILY_QUOTA_HINTS):
         return LLMDailyQuotaExhaustedError()
+
     retry_after: int | None = None
     if retry_after_header:
         try:
@@ -380,7 +429,12 @@ def _classify_429_error(body_text: str, retry_after_header: str | None) -> AppEr
     return LLMRateLimitedError(retry_after_seconds=retry_after)
 
 
-def _build_gemini_payload(request: LLMRequest) -> dict[str, Any]:
+def _build_gemini_payload(
+    request: LLMRequest,
+    *,
+    thinking_level: str | None = None,
+    thinking_budget: int | None = None,
+) -> dict[str, Any]:
     contents = [
         {
             "role": "model" if msg.role == "assistant" else "user",
@@ -394,6 +448,10 @@ def _build_gemini_payload(request: LLMRequest) -> dict[str, Any]:
     }
     if request.response_mime_type:
         gen_config["responseMimeType"] = request.response_mime_type
+    if thinking_level is not None:
+        gen_config["thinkingConfig"] = {"thinkingLevel": thinking_level}
+    elif thinking_budget is not None:
+        gen_config["thinkingConfig"] = {"thinkingBudget": thinking_budget}
 
     payload: dict[str, Any] = {
         "contents": contents,
@@ -406,7 +464,9 @@ def _build_gemini_payload(request: LLMRequest) -> dict[str, Any]:
     return payload
 
 
-def _extract_gemini_text_and_usage(data: dict[str, Any]) -> tuple[str, int, int, int, str | None]:
+def _extract_gemini_text_and_usage(
+    data: dict[str, Any],
+) -> tuple[str, int, int, int, int, str | None]:
     candidates = data.get("candidates") or []
     parts_text: list[str] = []
     finish_reason: str | None = None
@@ -419,8 +479,20 @@ def _extract_gemini_text_and_usage(data: dict[str, Any]) -> tuple[str, int, int,
     usage = data.get("usageMetadata") or {}
     prompt_tokens = int(usage.get("promptTokenCount") or 0)
     completion_tokens = int(usage.get("candidatesTokenCount") or 0)
+    raw_thoughts = usage.get("thoughtsTokenCount")
     total_tokens = int(usage.get("totalTokenCount") or (prompt_tokens + completion_tokens))
-    return "".join(parts_text), prompt_tokens, completion_tokens, total_tokens, finish_reason
+    if raw_thoughts is not None:
+        thinking_tokens = max(0, int(raw_thoughts))
+    else:
+        thinking_tokens = max(0, total_tokens - prompt_tokens - completion_tokens)
+    return (
+        "".join(parts_text),
+        prompt_tokens,
+        completion_tokens,
+        thinking_tokens,
+        total_tokens,
+        finish_reason,
+    )
 
 
 class GeminiProvider:
@@ -435,17 +507,31 @@ class GeminiProvider:
         timeout_seconds: float = 60.0,
         pacer: RateLimitPacer | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        thinking_level: str | None = None,
+        thinking_budget: int | None = None,
+        thinking_token_reserve: int = 256,
+        max_retries: int = 2,
+        retry_base_seconds: float = 0.5,
+        sleeper: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         if not api_key or not api_key.strip():
             raise LLMUnavailableError("GEMINI_API_KEY is not configured.")
         if not model_name or not model_name.strip():
             raise LLMUnavailableError("MINDVAULT_LLM_MODEL is not configured.")
+        if thinking_level is not None and thinking_budget is not None:
+            raise ValueError("Set at most one of thinking_level or thinking_budget.")
         self._api_key = api_key.strip()
         self._model_name = model_name.strip()
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._pacer = pacer
         self._transport = transport
+        self._thinking_level = thinking_level
+        self._thinking_budget = thinking_budget
+        self._thinking_token_reserve = max(0, thinking_token_reserve)
+        self._max_retries = max(0, max_retries)
+        self._retry_base_seconds = max(0.0, retry_base_seconds)
+        self._sleep = sleeper if sleeper is not None else asyncio.sleep
 
     @property
     def provider_name(self) -> str:
@@ -476,69 +562,119 @@ class GeminiProvider:
             return [m for m in models if isinstance(m, dict)]
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
-        est_tokens = estimate_request_tokens(request)
-        pacer_entry = await self._pacer.acquire(est_tokens) if self._pacer else None
-
+        est_tokens = estimate_request_tokens(request, thinking_reserve=self._thinking_token_reserve)
         url = f"{self._base_url}/models/{self._model_name}:generateContent"
-        payload = _build_gemini_payload(request)
+        payload = _build_gemini_payload(
+            request,
+            thinking_level=self._thinking_level,
+            thinking_budget=self._thinking_budget,
+        )
         t0 = time.perf_counter()
-        try:
-            async with self._client() as client:
-                resp = await client.post(url, headers=self._headers(), json=payload)
-        except httpx.HTTPError as exc:
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            logger.warning(
-                "LLM call failed",
-                extra={
-                    "provider": self.provider_name,
-                    "model": self._model_name,
-                    "latency_ms": latency_ms,
-                    "outcome": "error",
-                    "error_code": "llm_unavailable",
-                },
-            )
-            raise LLMUnavailableError("Network error contacting Gemini API.") from exc
+        max_attempts = 1 + self._max_retries
+        resp: httpx.Response | None = None
+        pacer_entry: _PacerEntry | None = None
+        attempts = 0
 
+        for attempt in range(1, max_attempts + 1):
+            attempts = attempt
+            pacer_entry = await self._pacer.acquire(est_tokens) if self._pacer else None
+            try:
+                async with self._client() as client:
+                    resp = await client.post(url, headers=self._headers(), json=payload)
+            except httpx.HTTPError as exc:
+                if attempt < max_attempts:
+                    delay = self._retry_base_seconds * (2 ** (attempt - 1))
+                    jitter = random.uniform(0.0, delay * 0.5) if delay > 0 else 0.0  # noqa: S311
+                    await self._sleep(delay + jitter)
+                    continue
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                logger.warning(
+                    "LLM call failed",
+                    extra={
+                        "provider": self.provider_name,
+                        "model": self._model_name,
+                        "attempts": attempts,
+                        "latency_ms": latency_ms,
+                        "outcome": "error",
+                        "error_code": "llm_unavailable",
+                    },
+                )
+                raise LLMUnavailableError("Network error contacting Gemini API.") from exc
+
+            # Never retry 429 (rate-limited or daily quota exhausted).
+            if resp.status_code == 429:
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                err = _classify_429_error(resp.text, resp.headers.get("Retry-After"))
+                logger.warning(
+                    "LLM call rate-limited",
+                    extra={
+                        "provider": self.provider_name,
+                        "model": self._model_name,
+                        "attempts": attempts,
+                        "latency_ms": latency_ms,
+                        "outcome": "error",
+                        "error_code": err.code,
+                    },
+                )
+                raise err
+
+            if resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt < max_attempts:
+                delay = self._retry_base_seconds * (2 ** (attempt - 1))
+                jitter = random.uniform(0.0, delay * 0.5) if delay > 0 else 0.0  # noqa: S311
+                await self._sleep(delay + jitter)
+                continue
+
+            if resp.status_code >= 400:
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                logger.warning(
+                    "LLM call error",
+                    extra={
+                        "provider": self.provider_name,
+                        "model": self._model_name,
+                        "attempts": attempts,
+                        "latency_ms": latency_ms,
+                        "outcome": "error",
+                        "error_code": "llm_unavailable",
+                        "upstream_status": resp.status_code,
+                    },
+                )
+                raise LLMUnavailableError(f"Gemini API returned HTTP {resp.status_code}.")
+            break
+
+        assert resp is not None  # noqa: S101
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if resp.status_code == 429:
-            err = _classify_429_error(resp.text, resp.headers.get("Retry-After"))
-            logger.warning(
-                "LLM call rate-limited",
-                extra={
-                    "provider": self.provider_name,
-                    "model": self._model_name,
-                    "latency_ms": latency_ms,
-                    "outcome": "error",
-                    "error_code": err.code,
-                },
-            )
-            raise err
-        if resp.status_code >= 400:
-            logger.warning(
-                "LLM call error",
-                extra={
-                    "provider": self.provider_name,
-                    "model": self._model_name,
-                    "latency_ms": latency_ms,
-                    "outcome": "error",
-                    "error_code": "llm_unavailable",
-                    "upstream_status": resp.status_code,
-                },
-            )
-            raise LLMUnavailableError(f"Gemini API returned HTTP {resp.status_code}.")
-
         data = resp.json()
-        out_text, p_tok, c_tok, t_tok, finish_reason = _extract_gemini_text_and_usage(data)
+        out_text, p_tok, c_tok, th_tok, t_tok, finish_reason = _extract_gemini_text_and_usage(data)
         if self._pacer and pacer_entry is not None and t_tok > 0:
             await self._pacer.reconcile(pacer_entry, t_tok)
+
+        if finish_reason == "MAX_TOKENS":
+            logger.warning(
+                "LLM output truncated",
+                extra={
+                    "provider": self.provider_name,
+                    "model": self._model_name,
+                    "attempts": attempts,
+                    "prompt_tokens": p_tok,
+                    "completion_tokens": c_tok,
+                    "thinking_tokens": th_tok,
+                    "total_tokens": t_tok,
+                    "latency_ms": latency_ms,
+                    "outcome": "truncated",
+                    "error_code": "llm_output_truncated",
+                },
+            )
+            raise LLMOutputTruncatedError()
 
         logger.info(
             "LLM call completed",
             extra={
                 "provider": self.provider_name,
                 "model": self._model_name,
+                "attempts": attempts,
                 "prompt_tokens": p_tok,
                 "completion_tokens": c_tok,
+                "thinking_tokens": th_tok,
                 "total_tokens": t_tok,
                 "latency_ms": latency_ms,
                 "outcome": "ok",
@@ -550,21 +686,27 @@ class GeminiProvider:
             provider=self.provider_name,
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
+            thinking_tokens=th_tok,
             total_tokens=t_tok,
             latency_ms=latency_ms,
             finish_reason=finish_reason,
         )
 
     async def stream(self, request: LLMRequest) -> AsyncIterator[LLMStreamEvent]:
-        est_tokens = estimate_request_tokens(request)
+        est_tokens = estimate_request_tokens(request, thinking_reserve=self._thinking_token_reserve)
         pacer_entry = await self._pacer.acquire(est_tokens) if self._pacer else None
 
         url = f"{self._base_url}/models/{self._model_name}:streamGenerateContent"
-        payload = _build_gemini_payload(request)
+        payload = _build_gemini_payload(
+            request,
+            thinking_level=self._thinking_level,
+            thinking_budget=self._thinking_budget,
+        )
         t0 = time.perf_counter()
         chunks: list[str] = []
         prompt_tokens = 0
         completion_tokens = 0
+        thinking_tokens = 0
         total_tokens = 0
         finish_reason: str | None = None
 
@@ -592,11 +734,15 @@ class GeminiProvider:
                     if not raw_json or raw_json == "[DONE]":
                         continue
                     event_data = json.loads(raw_json)
-                    delta, p_tok, c_tok, t_tok, fin = _extract_gemini_text_and_usage(event_data)
+                    delta, p_tok, c_tok, th_tok, t_tok, fin = _extract_gemini_text_and_usage(
+                        event_data
+                    )
                     if p_tok:
                         prompt_tokens = p_tok
                     if c_tok:
                         completion_tokens = c_tok
+                    if th_tok:
+                        thinking_tokens = th_tok
                     if t_tok:
                         total_tokens = t_tok
                     if fin:
@@ -609,17 +755,37 @@ class GeminiProvider:
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if total_tokens == 0:
-            total_tokens = prompt_tokens + completion_tokens
+            total_tokens = prompt_tokens + completion_tokens + thinking_tokens
         if self._pacer and pacer_entry is not None and total_tokens > 0:
             await self._pacer.reconcile(pacer_entry, total_tokens)
+
+        if finish_reason == "MAX_TOKENS":
+            logger.warning(
+                "LLM stream truncated",
+                extra={
+                    "provider": self.provider_name,
+                    "model": self._model_name,
+                    "attempts": 1,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "thinking_tokens": thinking_tokens,
+                    "total_tokens": total_tokens,
+                    "latency_ms": latency_ms,
+                    "outcome": "truncated",
+                    "error_code": "llm_output_truncated",
+                },
+            )
+            raise LLMOutputTruncatedError()
 
         logger.info(
             "LLM stream completed",
             extra={
                 "provider": self.provider_name,
                 "model": self._model_name,
+                "attempts": 1,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
+                "thinking_tokens": thinking_tokens,
                 "total_tokens": total_tokens,
                 "latency_ms": latency_ms,
                 "outcome": "ok",
@@ -633,6 +799,7 @@ class GeminiProvider:
                 provider=self.provider_name,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                thinking_tokens=thinking_tokens,
                 total_tokens=total_tokens,
                 latency_ms=latency_ms,
                 finish_reason=finish_reason,
@@ -739,4 +906,8 @@ def create_llm_provider(
         base_url=settings.gemini_base_url,
         timeout_seconds=settings.llm_timeout_seconds,
         pacer=active_pacer,
+        thinking_level=settings.llm_thinking_level,
+        thinking_budget=settings.llm_thinking_budget,
+        thinking_token_reserve=settings.llm_thinking_token_reserve,
+        max_retries=settings.llm_max_retries,
     )
