@@ -8,10 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.conversation import MAX_CONVERSATION_TITLE_LENGTH
 from app.models.message import MAX_MESSAGE_CONTENT_LENGTH
+from app.schemas.search import SearchFilters
 
 MessageRole = Literal["user", "assistant"]
 MessageStatus = Literal["complete", "failed", "truncated", "refused", "streaming"]
 MessageVerdict = Literal["answerable", "unanswerable", "malformed"]
+CitationSourceStatus = Literal["active", "updated", "removed"]
+MAX_USER_QUESTION_CHARS = 2_000
 
 
 class MessageCitation(BaseModel):
@@ -25,6 +28,7 @@ class MessageCitation(BaseModel):
     page_start: int | None = Field(default=None, ge=1)
     page_end: int | None = Field(default=None, ge=1)
     marker: str = Field(min_length=1, max_length=32)
+    source_status: CitationSourceStatus = "active"
 
 
 class ConversationCreateRequest(BaseModel):
@@ -94,3 +98,23 @@ class MessageResponse(BaseModel):
 class MessageListResponse(BaseModel):
     items: list[MessageResponse]
     next_cursor: str | None
+
+
+class MessageCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=MAX_USER_QUESTION_CHARS)
+    filters: SearchFilters | None = None
+
+    @field_validator("content")
+    @classmethod
+    def _strip_content(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("content must not be blank")
+        return stripped
+
+
+class MessageExchangeResponse(BaseModel):
+    user_message: MessageResponse
+    assistant_message: MessageResponse
