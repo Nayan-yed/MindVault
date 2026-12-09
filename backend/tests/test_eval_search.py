@@ -5,17 +5,23 @@ from __future__ import annotations
 import json
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.eval.search_eval import (
     DEFAULT_MODES,
+    ChunkPosition,
     EvalQuestion,
     ExpectedTarget,
     bootstrap_mean_ci,
+    bootstrap_paired_delta_ci,
     build_keyword_or_tsquery_text,
+    categorise_misses_counts,
     compute_threshold_separation,
+    evaluate_adoption_verdict,
+    fuse_reciprocal_rank,
     is_doc_hit,
     is_page_hit,
     load_questions,
@@ -179,6 +185,86 @@ def test_build_keyword_or_tsquery_text() -> None:
     assert build_keyword_or_tsquery_text("   ") is None
 
 
+def test_fuse_reciprocal_rank_scoring_and_tiebreak() -> None:
+    c1 = _item("Doc A", 1, 1, score=0.9)
+    c2 = _item("Doc A", 2, 2, score=0.8)
+    c3 = _item("Doc B", 3, 3, score=0.7)
+
+    # c2 appears in both (vec rank 2, lex rank 1); c1 only vec rank 1; c3 only lex rank 2.
+    fused = fuse_reciprocal_rank([c1, c2], [c2, c3], k=60, top_k=2)
+    assert len(fused) == 2
+    assert fused[0].chunk_id == c2.chunk_id
+    assert fused[0].score == pytest.approx((1.0 / 62.0) + (1.0 / 61.0), abs=1e-9)
+    # Tie-break: c1 (vec rank 1, score 1/61) beats c3 (lex rank 2, score 1/62).
+    assert fused[1].chunk_id == c1.chunk_id
+    assert fused[1].score == pytest.approx(1.0 / 61.0, abs=1e-9)
+
+    # Exact score tie: vec rank 1 vs lex rank 1 -> vector rank wins deterministically.
+    tie_fused = fuse_reciprocal_rank([c1], [c3], k=60, top_k=2)
+    assert [x.chunk_id for x in tie_fused] == [c1.chunk_id, c3.chunk_id]
+
+
+def test_bootstrap_paired_delta_ci_and_adoption_verdict() -> None:
+    # Strictly positive improvement across all items -> CI excludes zero.
+    pos: dict[str, Any] = bootstrap_paired_delta_ci(
+        [1.0, 1.0, 1.0, 1.0, 1.0], [0.5, 0.5, 0.5, 0.5, 0.5]
+    )
+    assert pos["mean_delta"] == pytest.approx(0.5, abs=1e-4)
+    assert pos["excludes_zero"] is True
+    assert float(pos["ci95_low"]) > 0.0
+
+    # Adopted when MRR CI > 0 AND p95 < 250ms; not adopted if p95 >= 250ms.
+    v_ok = evaluate_adoption_verdict({"mrr_at_10": pos}, p95_latency_ms=140.0)
+    assert v_ok["verdict"] == "adopted"
+    v_slow = evaluate_adoption_verdict({"mrr_at_10": pos}, p95_latency_ms=250.0)
+    assert v_slow["verdict"] == "not_adopted"
+
+    # Positive mean but CI includes zero -> strictly not_adopted regardless of mean!
+    noisy: dict[str, Any] = bootstrap_paired_delta_ci(
+        [1.0, 0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0, 0.0]
+    )
+    assert float(noisy["mean_delta"]) > 0.0
+    assert float(noisy["ci95_low"]) <= 0.0
+    v_noisy = evaluate_adoption_verdict({"mrr_at_10": noisy}, p95_latency_ms=80.0)
+    assert v_noisy["verdict"] == "not_adopted"
+
+
+def test_categorise_misses_inspects_all_10_and_exact_chunk_index() -> None:
+    # Build a document with 3 sequential chunks: idx 0 (p.1), idx 1 (p.2), idx 2 (p.5).
+    c0 = _item("Doc A", 1, 1)
+    c1 = _item("Doc A", 2, 2)
+    c2 = _item("Doc A", 5, 5)
+    other_items = [_item("Doc B", i, i) for i in range(1, 9)]
+    positions = [
+        ChunkPosition(c0.chunk_id, "Doc A", 0, 1, 1),
+        ChunkPosition(c1.chunk_id, "Doc A", 1, 2, 2),
+        ChunkPosition(c2.chunk_id, "Doc A", 2, 5, 5),
+    ]
+
+    # q01 expects Doc A page 2 (chunk idx 1). Returned list has 7 wrong-doc items,
+    # then c0 (chunk idx 0) at rank 8:
+    # - top-5 miss inspection sees ranks 1..5 -> wrong_doc
+    # - top-10 miss inspection sees ALL 10 -> right_doc_wrong_page + adjacent_chunk_idx_pm1
+    q01 = EvalQuestion(
+        id="q01",
+        question="Q?",
+        expected=(ExpectedTarget("Doc A", (2,)),),
+        answerable=True,
+    )
+    items_q01 = [*other_items[:7], c0, other_items[7], c2]
+    cats: dict[str, Any] = categorise_misses_counts([(q01, None, items_q01)], positions)
+
+    assert cats["top_5_misses"]["inspected_top_k"] == 5
+    assert cats["top_5_misses"]["overall"]["wrong_doc"] == 1
+    assert cats["top_5_misses"]["overall"]["right_doc_wrong_page"] == 0
+
+    assert cats["top_10_misses"]["inspected_top_k"] == 10
+    assert cats["top_10_misses"]["overall"]["wrong_doc"] == 0
+    assert cats["top_10_misses"]["overall"]["right_doc_wrong_page"] == 1
+    assert cats["top_10_misses"]["overall"]["adjacent_chunk_idx_pm1"] == 1
+    assert cats["top_10_misses"]["overall"]["non_adjacent"] == 0
+
+
 @pytest.mark.asyncio
 async def test_run_evaluation_end_to_end_and_privacy(
     db_session: AsyncSession, tmp_path: Path
@@ -285,7 +371,7 @@ async def test_run_evaluation_end_to_end_and_privacy(
 
     misses_path = tmp_path / "misses.jsonl"
     settings = make_settings(embedding_backend="fake")
-    summary = await run_evaluation(
+    summary: dict[str, Any] = await run_evaluation(
         settings=settings,
         questions=questions,
         user_email="eval-user@example.com",
@@ -293,6 +379,7 @@ async def test_run_evaluation_end_to_end_and_privacy(
         repeats=3,
         modes=DEFAULT_MODES,
         misses_out=misses_path,
+        include_sensitivity=True,
     )
 
     assert summary["total_questions"] == 3
@@ -308,6 +395,7 @@ async def test_run_evaluation_end_to_end_and_privacy(
         "vector_prefix_exact",
         "keyword_and",
         "keyword_or",
+        "hybrid_rrf_k60_d50",
     ):
         m = modes[mode_name]
         assert m["latency_ms"]["n_runs"] == 9  # 3 questions * 3 repeats
@@ -324,6 +412,23 @@ async def test_run_evaluation_end_to_end_and_privacy(
             == "n is too small to recommend a threshold"
         )
 
+    # Confirmatory vs exploratory paired CI labels.
+    assert (
+        modes["hybrid_rrf_k60_d50"]["paired_vs_vector_prefix_auto"]["comparison_type"]
+        == "confirmatory"
+    )
+    assert "adoption_verdict" in modes["hybrid_rrf_k60_d50"]
+    assert "confirmatory_adoption_verdict" in summary
+    assert modes["keyword_or"]["paired_vs_vector_prefix_auto"]["comparison_type"] == "exploratory"
+    assert "vector_prefix_auto_miss_categories" in summary
+    assert summary["vector_prefix_auto_miss_categories"]["top_10_misses"]["inspected_top_k"] == 10
+
+    # Exploratory sensitivity table has all 6 (k, depth) combinations labelled exploratory.
+    sens = summary["exploratory_sensitivity"]
+    assert sens["comparison_type"] == "exploratory"
+    assert len(sens["grid"]) == 6
+    assert all(entry["comparison_type"] == "exploratory" for entry in sens["grid"].values())
+
     # keyword_and misses q01 (contains nonexistenttermxyz), keyword_or hits both q01 and r01!
     assert modes["keyword_and"]["overall"]["recall_at_1"]["mean"] == 0.5
     assert modes["keyword_or"]["overall"]["recall_at_1"]["mean"] == 1.0
@@ -338,4 +443,7 @@ async def test_run_evaluation_end_to_end_and_privacy(
     # Misses file was written for non-rank-1 misses (e.g. keyword_and missed q01).
     assert misses_path.is_file()
     miss_lines = [json.loads(line) for line in misses_path.read_text(encoding="utf-8").splitlines()]
-    assert any(row["mode"] == "keyword_and" and row["id"] == "q01" for row in miss_lines)
+    assert any(
+        row["mode"] == "keyword_and" and row["id"] == "q01" and "returned_top10" in row
+        for row in miss_lines
+    )

@@ -133,3 +133,78 @@ Values are reported as `mean [95% CI low, 95% CI high]`.
 4. **A single cosine-similarity threshold cannot cleanly separate in-domain unanswerable questions (`AUROC = 0.6267` vs all answerable, `0.6703` vs correct-top-1).**
    - Because unanswerable questions reference topics present in the corpus, their top-1 cosine scores reach `0.7652` (median `0.6565`), causing a 70% false-positive rate at the F1-optimal cutoff.
    - Furthermore, `n = 10` unanswerable questions is too small to calibrate or recommend a production threshold; Phase 4 RAG abstention must rely on grounded generation checks rather than a hard retrieval score threshold alone.
+
+---
+
+## 7. Phase 3.4b: Eval-Only Hybrid Retrieval (`hybrid_rrf_k60_d50`)
+
+### 7.1 Pre-Registered Adoption Rule & Confirmatory Verdict
+
+- **Rule:** Adopt hybrid retrieval into `POST /api/v1/search` **only if** both:
+  1. The **confirmatory** paired 95% bootstrap CI for `ΔMRR@10` (`hybrid_rrf_k60_d50 - vector_prefix_auto`) strictly excludes zero (`ci95_low > 0.0`), **and**
+  2. End-to-end **p95 latency stays under `250 ms`** (both legs + RRF fusion, idle worker, 3 warmup queries discarded, 3 timed repeats per query, `n = 210`).
+- **Verdict:** **`NOT ADOPTED`** (failed both criteria):
+  - `ΔMRR@10 = +0.0118`, paired 95% CI **`[-0.0734, +0.0957]`** (includes zero).
+  - End-to-end latency (`n = 210`): **p50 = `187.21 ms`**, **p95 = `377.79 ms`** (exceeds `250 ms`; both vector and `keyword_or` legs ran sequentially on the same host with zero active ingestion jobs).
+- No Search API or schema changes were made; `hybrid_rrf_k60_d50` remains eval-only.
+
+### 7.2 Exact Miss Categorisation for `vector_prefix_auto` (Counts Only)
+
+Inspected against active `chunks.chunk_index` in PostgreSQL (read-only). Rank-1 misses inspect rank 1; top-5 misses inspect top 5; **top-10 misses inspect all 10 results**.
+
+| Slice | Inspected `k` | Total Misses | `wrong_doc` | `right_doc_wrong_page` | Exact `chunk_index ± 1` | Page `± 1` (non-adj chunk) | Non-adjacent |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Rank-1 misses** | 1 | 23 (`q`: 13, `r`: 10) | 10 (`q`: 7, `r`: 3) | 13 (`q`: 6, `r`: 7) | 5 (`q`: 3, `r`: 2) | 0 | 8 (`q`: 3, `r`: 5) |
+| **Top-5 misses** | 5 | 8 (`q`: 6, `r`: 2) | 1 (`q`: 1, `r`: 0) | 7 (`q`: 5, `r`: 2) | 4 (`q`: 3, `r`: 1) | 0 | 3 (`q`: 2, `r`: 1) |
+| **Top-10 misses** | **10** | 5 (`q`: 4, `r`: 1) | 0 (`q`: 0, `r`: 0) | 5 (`q`: 4, `r`: 1) | **5** (`q`: 4, `r`: 1) | 0 | **0** |
+
+*Takeaway:* When inspecting all 10 results, **5 of 5 (100%)** of `vector_prefix_auto`'s top-10 misses already retrieve an exact adjacent chunk (`chunk_index ± 1`) from the right document.
+
+### 7.3 Confirmatory Comparison: `hybrid_rrf_k60_d50` vs `vector_prefix_auto`
+
+Absolute metrics for `hybrid_rrf_k60_d50` (`k = 60`, candidate depth `50` per leg):
+
+| Group | `n` | Recall@1 | Recall@5 | Recall@10 | DocRecall@1 | DocRecall@5 | DocRecall@10 | MRR@10 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Overall** | 60 | 0.6500 [0.5333, 0.7667] | 0.8500 [0.7500, 0.9333] | 0.9167 [0.8333, 0.9833] | 0.8833 [0.8000, 0.9667] | 0.9500 [0.8833, 1.0000] | 0.9833 [0.9500, 1.0000] | 0.7428 [0.6471, 0.8322] |
+| Prefix `q` | 35 | 0.6286 [0.4571, 0.8000] | 0.8000 [0.6571, 0.9143] | 0.9143 [0.8286, 1.0000] | 0.8286 [0.6857, 0.9429] | 0.9143 [0.8286, 1.0000] | 0.9714 [0.9143, 1.0000] | 0.7139 [0.5841, 0.8414] |
+| Prefix `r` | 25 | 0.6800 [0.4800, 0.8400] | 0.9200 [0.8000, 1.0000] | 0.9200 [0.8000, 1.0000] | 0.9600 [0.8800, 1.0000] | 1.0000 [1.0000, 1.0000] | 1.0000 [1.0000, 1.0000] | 0.7833 [0.6333, 0.9000] |
+
+Paired bootstrap 95% CIs on per-question differences (`hybrid_rrf_k60_d50 - vector_prefix_auto`, **confirmatory**):
+
+| Group | `n` | ΔRecall@1 | ΔRecall@5 | ΔRecall@10 | ΔMRR@10 | Excludes 0 (MRR@10)? |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Overall (confirmatory)** | 60 | +0.0333 [-0.1000, +0.1667] | -0.0167 [-0.1000, +0.0667] | 0.0000 [-0.0667, +0.0667] | +0.0118 [-0.0734, +0.0957] | **No** |
+| Prefix `q` (exploratory subgroup) | 35 | 0.0000 [-0.1714, +0.1714] | -0.0286 [-0.1429, +0.0857] | +0.0286 [-0.0571, +0.1429] | -0.0049 [-0.1301, +0.1155] | No |
+| Prefix `r` (exploratory subgroup) | 25 | +0.0800 [-0.1200, +0.2800] | 0.0000 [-0.1200, +0.1200] | -0.0400 [-0.1200, 0.0000] | +0.0353 [-0.0813, +0.1493] | No |
+
+- **Unanswerable diagnostics (`hybrid_rrf_k60_d50`, `n = 10`):** 0/10 zero-results; top-1 RRF score min `0.026496`, median `0.032022`, max `0.032787` (rank-derived fusion scores, not relevance scores); AUROC `0.6392` vs all answerable (`n_pos = 60, n_neg = 10`) and `0.7103` vs correct-top-1 only (`n_pos = 39, n_neg = 10`). `n` is too small to recommend a threshold.
+
+### 7.4 Exploratory Paired Comparisons vs `vector_prefix_auto` (`n = 60`)
+
+> **Exploratory only** — not used for adoption decisions.
+
+| Mode (Exploratory) | ΔRecall@1 | ΔRecall@5 | ΔRecall@10 | ΔMRR@10 | Latency p50 / p95 (`n=210`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `vector_noprefix_auto` | -0.0500 [-0.1167, +0.0167] | -0.0167 [-0.0500, 0.0000] | -0.0167 [-0.0500, 0.0000] | -0.0347 [-0.0723, +0.0020] | 78.51 / 148.22 ms |
+| `vector_prefix_exact` | 0.0000 [0.0000, 0.0000] | 0.0000 [0.0000, 0.0000] | 0.0000 [0.0000, 0.0000] | 0.0000 [0.0000, 0.0000] | 92.77 / 199.55 ms |
+| `keyword_and` (API) | -0.5667 [-0.7000, -0.4333] | -0.8167 [-0.9167, -0.7167] | -0.8667 [-0.9500, -0.7833] | -0.6810 [-0.7826, -0.5774] | 15.78 / 29.87 ms |
+| `keyword_or` (eval-only) | -0.1167 [-0.2667, +0.0333] | -0.1167 [-0.2333, 0.0000] | -0.0667 [-0.1833, +0.0500] | -0.1102 [-0.2223, +0.0064] | 46.74 / 127.66 ms |
+
+*(Same-run `vector_prefix_auto` reference latency: p50 `93.10 ms`, p95 `173.74 ms`, `n = 210`.)*
+
+### 7.5 Exploratory RRF Sensitivity Table (`k ∈ {20, 60}`, `depth ∈ {20, 50, 100}`)
+
+> **Exploratory only — never used to choose the production config.**
+
+| Config (Exploratory) | Recall@1 | Recall@5 | Recall@10 | DocRecall@10 | MRR@10 | ΔRecall@1 vs baseline | ΔMRR@10 vs baseline |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `k=20, depth=20` | 0.6500 | 0.8667 | 0.9500 | 1.0000 | 0.7520 | +0.0333 [-0.1000, +0.1667] | +0.0210 [-0.0551, +0.0987] |
+| `k=20, depth=50` | 0.6500 | 0.8667 | 0.9833 | 1.0000 | 0.7497 | +0.0333 [-0.1000, +0.1667] | +0.0187 [-0.0645, +0.1010] |
+| `k=20, depth=100` | 0.6500 | 0.8833 | 0.9667 | 0.9833 | 0.7453 | +0.0333 [-0.1000, +0.1667] | +0.0143 [-0.0686, +0.0983] |
+| `k=60, depth=20` | 0.6500 | 0.8500 | 0.9333 | 1.0000 | 0.7487 | +0.0333 [-0.1000, +0.1667] | +0.0177 [-0.0604, +0.0965] |
+| `k=60, depth=50` (confirmatory) | 0.6500 | 0.8500 | 0.9167 | 0.9833 | 0.7428 | +0.0333 [-0.1000, +0.1667] | +0.0118 [-0.0734, +0.0957] |
+| `k=60, depth=100` | 0.6500 | 0.8333 | 0.9000 | 0.9667 | 0.7391 | +0.0333 [-0.1000, +0.1667] | +0.0081 [-0.0809, +0.0964] |
+
+All six exploratory settings have paired `ΔMRR@10` 95% CIs that straddle zero, reinforcing the **`NOT ADOPTED`** decision.
+

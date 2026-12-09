@@ -47,6 +47,11 @@ from app.services.search_service import build_plain_snippet, execute_search
 _PREFIX_RE = re.compile(r"^([A-Za-z]+)")
 _BOOTSTRAP_SAMPLES = 2_000
 _BOOTSTRAP_SEED = 42
+_BASELINE_MODE_NAME = "vector_prefix_auto"
+_CONFIRMATORY_HYBRID_MODE_NAME = "hybrid_rrf_k60_d50"
+_ADOPTION_MAX_P95_MS = 250.0
+_SENSITIVITY_KS: tuple[int, ...] = (20, 60)
+_SENSITIVITY_DEPTHS: tuple[int, ...] = (20, 50, 100)
 
 
 @dataclass(frozen=True)
@@ -71,9 +76,11 @@ class EvalQuestion:
 @dataclass(frozen=True)
 class EvalModeSpec:
     name: str
-    kind: str  # "vector" | "keyword_and" | "keyword_or"
+    kind: str  # "vector" | "keyword_and" | "keyword_or" | "hybrid_rrf"
     use_query_prefix: bool = True
     strategy: str = "auto"
+    rrf_k: int = 60
+    candidate_depth: int = 50
 
 
 DEFAULT_MODES: tuple[EvalModeSpec, ...] = (
@@ -82,6 +89,14 @@ DEFAULT_MODES: tuple[EvalModeSpec, ...] = (
     EvalModeSpec("vector_prefix_exact", "vector", use_query_prefix=True, strategy="exact"),
     EvalModeSpec("keyword_and", "keyword_and"),
     EvalModeSpec("keyword_or", "keyword_or"),
+    EvalModeSpec(
+        _CONFIRMATORY_HYBRID_MODE_NAME,
+        "hybrid_rrf",
+        use_query_prefix=True,
+        strategy="auto",
+        rrf_k=60,
+        candidate_depth=50,
+    ),
 )
 
 
@@ -228,6 +243,274 @@ def bootstrap_mean_ci(
     low = means[int(0.025 * n_resamples)]
     high = means[min(n_resamples - 1, int(0.975 * n_resamples))]
     return round(mean_val, 4), round(low, 4), round(high, 4)
+
+
+def bootstrap_paired_delta_ci(
+    candidate_values: Sequence[float],
+    baseline_values: Sequence[float],
+    *,
+    n_resamples: int = _BOOTSTRAP_SAMPLES,
+    seed: int = _BOOTSTRAP_SEED,
+) -> dict[str, object]:
+    """Return paired bootstrap 95% CI on per-question differences (candidate - baseline)."""
+    if len(candidate_values) != len(baseline_values):
+        raise ValueError(
+            f"Paired sequences must have equal length: "
+            f"{len(candidate_values)} != {len(baseline_values)}"
+        )
+    deltas = [c - b for c, b in zip(candidate_values, baseline_values, strict=True)]
+    mean_d, lo, hi = bootstrap_mean_ci(deltas, n_resamples=n_resamples, seed=seed)
+    return {
+        "n": len(deltas),
+        "mean_delta": mean_d,
+        "ci95_low": lo,
+        "ci95_high": hi,
+        "excludes_zero": bool(lo > 0.0 or hi < 0.0),
+    }
+
+
+def fuse_reciprocal_rank(
+    vector_items: Sequence[SearchResultItem],
+    lexical_items: Sequence[SearchResultItem],
+    *,
+    k: int = 60,
+    top_k: int = 10,
+) -> list[SearchResultItem]:
+    """Reciprocal Rank Fusion (RRF) of vector and lexical candidate lists.
+
+    Note: RRF scores are rank-derived fusion scores in ``(0, 2/(k+1)]``, NOT
+    calibrated relevance probabilities. Tie-breaking is deterministic:
+    ``(-rrf_score, best_vector_rank_or_inf, str(chunk_id))``.
+    """
+    scores: dict[uuid.UUID, float] = {}
+    vec_rank: dict[uuid.UUID, int] = {}
+    items_by_id: dict[uuid.UUID, SearchResultItem] = {}
+
+    for rank_idx, item in enumerate(vector_items, start=1):
+        cid = item.chunk_id
+        if cid not in vec_rank:
+            vec_rank[cid] = rank_idx
+            items_by_id[cid] = item
+            scores[cid] = scores.get(cid, 0.0) + (1.0 / (k + rank_idx))
+
+    seen_lex: set[uuid.UUID] = set()
+    for rank_idx, item in enumerate(lexical_items, start=1):
+        cid = item.chunk_id
+        if cid not in seen_lex:
+            seen_lex.add(cid)
+            items_by_id.setdefault(cid, item)
+            scores[cid] = scores.get(cid, 0.0) + (1.0 / (k + rank_idx))
+
+    ordered_ids = sorted(
+        scores.keys(),
+        key=lambda cid: (-scores[cid], float(vec_rank.get(cid, 10**9)), str(cid)),
+    )
+    return [
+        items_by_id[cid].model_copy(update={"score": scores[cid]}) for cid in ordered_ids[:top_k]
+    ]
+
+
+def _extract_per_question_metrics(
+    records: Sequence[dict[str, object]],
+) -> dict[str, list[float]]:
+    r1: list[float] = []
+    r5: list[float] = []
+    r10: list[float] = []
+    mrr: list[float] = []
+    for rec in records:
+        page_rank = rec["first_page_hit_rank"]
+        assert page_rank is None or isinstance(page_rank, int)  # noqa: S101
+        r1.append(1.0 if page_rank is not None and page_rank <= 1 else 0.0)
+        r5.append(1.0 if page_rank is not None and page_rank <= 5 else 0.0)
+        r10.append(1.0 if page_rank is not None and page_rank <= 10 else 0.0)
+        mrr.append((1.0 / page_rank) if page_rank is not None and page_rank <= 10 else 0.0)
+    return {
+        "recall_at_1": r1,
+        "recall_at_5": r5,
+        "recall_at_10": r10,
+        "mrr_at_10": mrr,
+    }
+
+
+def compute_paired_comparison(
+    candidate_records: Sequence[dict[str, object]],
+    baseline_records: Sequence[dict[str, object]],
+    *,
+    comparison_type: str,
+) -> dict[str, object]:
+    """Compute paired bootstrap 95% CIs for candidate minus baseline (overall + by prefix)."""
+    base_by_id = {str(r["id"]): r for r in baseline_records}
+    aligned_cand: list[dict[str, object]] = []
+    aligned_base: list[dict[str, object]] = []
+    for rec in candidate_records:
+        qid = str(rec["id"])
+        if qid in base_by_id:
+            aligned_cand.append(rec)
+            aligned_base.append(base_by_id[qid])
+
+    cand_m = _extract_per_question_metrics(aligned_cand)
+    base_m = _extract_per_question_metrics(aligned_base)
+    overall = {
+        metric: bootstrap_paired_delta_ci(cand_m[metric], base_m[metric])
+        for metric in ("recall_at_1", "recall_at_5", "recall_at_10", "mrr_at_10")
+    }
+
+    by_prefix_cand: dict[str, list[dict[str, object]]] = defaultdict(list)
+    by_prefix_base: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for c_rec, b_rec in zip(aligned_cand, aligned_base, strict=True):
+        pref = str(c_rec["prefix"])
+        by_prefix_cand[pref].append(c_rec)
+        by_prefix_base[pref].append(b_rec)
+
+    by_prefix: dict[str, object] = {}
+    for pref in sorted(by_prefix_cand.keys()):
+        cm = _extract_per_question_metrics(by_prefix_cand[pref])
+        bm = _extract_per_question_metrics(by_prefix_base[pref])
+        by_prefix[pref] = {
+            metric: bootstrap_paired_delta_ci(cm[metric], bm[metric])
+            for metric in ("recall_at_1", "recall_at_5", "recall_at_10", "mrr_at_10")
+        }
+
+    return {
+        "comparison_type": comparison_type,
+        "baseline_mode": _BASELINE_MODE_NAME,
+        "overall": overall,
+        "by_prefix": by_prefix,
+    }
+
+
+def evaluate_adoption_verdict(
+    paired_overall: dict[str, object],
+    *,
+    p95_latency_ms: float,
+    max_p95_ms: float = _ADOPTION_MAX_P95_MS,
+) -> dict[str, object]:
+    """Apply the pre-registered 3.4b adoption rule strictly (no tuning to fit)."""
+    mrr_ci = paired_overall["mrr_at_10"]
+    assert isinstance(mrr_ci, dict)  # noqa: S101
+    mrr_ci_low = float(mrr_ci["ci95_low"])
+    mrr_strictly_positive = mrr_ci_low > 0.0
+    latency_ok = p95_latency_ms < max_p95_ms
+    adopted = mrr_strictly_positive and latency_ok
+    return {
+        "verdict": "adopted" if adopted else "not_adopted",
+        "mrr_at_10_ci95_low": mrr_ci_low,
+        "mrr_at_10_ci_excludes_zero_positive": mrr_strictly_positive,
+        "p95_latency_ms": p95_latency_ms,
+        "p95_under_250ms": latency_ok,
+        "rule": (
+            "Adopt only if paired 95% CI for MRR@10 strictly excludes 0 "
+            "(ci95_low > 0) AND p95 < 250 ms."
+        ),
+    }
+
+
+@dataclass(frozen=True)
+class ChunkPosition:
+    chunk_id: uuid.UUID
+    document_title: str
+    chunk_index: int
+    page_start: int | None
+    page_end: int | None
+
+
+def categorise_misses_counts(
+    miss_entries: Sequence[tuple[EvalQuestion, int | None, Sequence[SearchResultItem]]],
+    chunk_positions: Sequence[ChunkPosition],
+) -> dict[str, object]:
+    """Categorise vector misses into counts ONLY (no titles, no text).
+
+    Inspects rank 1 for rank-1 misses, top 5 for top-5 misses, and ALL 10 results
+    for top-10 misses. Uses exact ``chunk_index +/- 1`` adjacency from Postgres.
+    """
+    by_id: dict[uuid.UUID, ChunkPosition] = {cp.chunk_id: cp for cp in chunk_positions}
+    by_doc: dict[str, list[ChunkPosition]] = defaultdict(list)
+    for cp in chunk_positions:
+        by_doc[cp.document_title].append(cp)
+
+    def _slice_counts(
+        subset: Sequence[tuple[EvalQuestion, int | None, Sequence[SearchResultItem]]],
+        inspect_k: int,
+    ) -> dict[str, object]:
+        def _empty_bucket() -> dict[str, int]:
+            return {
+                "total_misses": 0,
+                "wrong_doc": 0,
+                "right_doc_wrong_page": 0,
+                "adjacent_chunk_idx_pm1": 0,
+                "adjacent_page_pm1_non_adj_chunk": 0,
+                "non_adjacent": 0,
+            }
+
+        overall = _empty_bucket()
+        by_prefix: dict[str, dict[str, int]] = defaultdict(_empty_bucket)
+
+        for q, _first_hit, items in subset:
+            overall["total_misses"] += 1
+            pb = by_prefix[q.prefix]
+            pb["total_misses"] += 1
+
+            exp_map = {e.document: set(e.pages) for e in q.expected}
+            inspected = list(items[:inspect_k])
+            same_doc_items = [it for it in inspected if it.document_title in exp_map]
+            if not same_doc_items:
+                overall["wrong_doc"] += 1
+                pb["wrong_doc"] += 1
+                continue
+
+            overall["right_doc_wrong_page"] += 1
+            pb["right_doc_wrong_page"] += 1
+
+            is_chunk_adj = False
+            is_page_adj = False
+            for it in same_doc_items:
+                doc_title = it.document_title
+                exp_pages = exp_map[doc_title]
+                doc_cps = by_doc.get(doc_title, [])
+                exp_idxs = {
+                    cp.chunk_index
+                    for cp in doc_cps
+                    if cp.page_start is not None
+                    and cp.page_end is not None
+                    and any(cp.page_start <= p <= cp.page_end for p in exp_pages)
+                }
+                ret_cp = by_id.get(it.chunk_id)
+                if ret_cp is not None and any(abs(ret_cp.chunk_index - ei) == 1 for ei in exp_idxs):
+                    is_chunk_adj = True
+                    break
+                if (
+                    it.page_start is not None
+                    and it.page_end is not None
+                    and any(
+                        abs(it.page_start - p) <= 1 or abs(it.page_end - p) <= 1 for p in exp_pages
+                    )
+                ):
+                    is_page_adj = True
+
+            if is_chunk_adj:
+                overall["adjacent_chunk_idx_pm1"] += 1
+                pb["adjacent_chunk_idx_pm1"] += 1
+            elif is_page_adj:
+                overall["adjacent_page_pm1_non_adj_chunk"] += 1
+                pb["adjacent_page_pm1_non_adj_chunk"] += 1
+            else:
+                overall["non_adjacent"] += 1
+                pb["non_adjacent"] += 1
+
+        return {
+            "inspected_top_k": inspect_k,
+            "overall": overall,
+            "by_prefix": dict(sorted(by_prefix.items())),
+        }
+
+    rank1 = [m for m in miss_entries if m[1] is None or m[1] > 1]
+    top5 = [m for m in miss_entries if m[1] is None or m[1] > 5]
+    top10 = [m for m in miss_entries if m[1] is None]
+    return {
+        "rank_1_misses": _slice_counts(rank1, 1),
+        "top_5_misses": _slice_counts(top5, 5),
+        "top_10_misses": _slice_counts(top10, 10),
+    }
 
 
 def compute_threshold_separation(
@@ -404,7 +687,7 @@ async def _eval_keyword_or_search(
 
 
 def _embedder_for_mode(settings: Settings, spec: EvalModeSpec) -> Embedder | None:
-    if spec.kind != "vector":
+    if spec.kind not in ("vector", "hybrid_rrf"):
         return None
     if spec.use_query_prefix:
         return get_query_embedder(settings)
@@ -441,6 +724,35 @@ async def _run_single_query(
                 ),
             }
         )
+        if spec.kind == "hybrid_rrf":
+            vec_payload = SearchRequest(
+                query=query_text,
+                mode="vector",
+                top_k=spec.candidate_depth,
+            )
+            vec_resp = await execute_search(
+                session,
+                settings=mode_settings,
+                vector_store=vector_store,
+                embed_semaphore=embed_semaphore,
+                user_id=user_id,
+                payload=vec_payload,
+                embedder=embedder,
+            )
+            lex_resp = await _eval_keyword_or_search(
+                session,
+                user_id=user_id,
+                query=query_text,
+                top_k=spec.candidate_depth,
+            )
+            fused = fuse_reciprocal_rank(
+                vec_resp.items,
+                lex_resp.items,
+                k=spec.rrf_k,
+                top_k=top_k,
+            )
+            return SearchResponse(mode="vector", total_returned=len(fused), items=fused)
+
         api_mode = "vector" if spec.kind == "vector" else "keyword"
         payload = SearchRequest(query=query_text, mode=api_mode, top_k=top_k)
         return await execute_search(
@@ -452,6 +764,155 @@ async def _run_single_query(
             payload=payload,
             embedder=embedder,
         )
+
+
+async def _load_chunk_positions(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    user_id: uuid.UUID,
+) -> list[ChunkPosition]:
+    """Load active chunk positions (read-only) for exact chunk_index +/- 1 miss analysis."""
+    async with session_factory() as session:
+        await session.execute(text("SET TRANSACTION READ ONLY"))
+        rows = (
+            await session.execute(
+                select(
+                    Chunk.id,
+                    Document.title,
+                    Chunk.chunk_index,
+                    Chunk.page_start,
+                    Chunk.page_end,
+                )
+                .join(
+                    Document,
+                    (Document.id == Chunk.document_id) & (Document.user_id == Chunk.user_id),
+                )
+                .where(
+                    Chunk.user_id == user_id,
+                    Document.user_id == user_id,
+                    Document.deleted_at.is_(None),
+                    Chunk.version == Document.active_version,
+                )
+            )
+        ).all()
+        return [
+            ChunkPosition(
+                chunk_id=r.id,
+                document_title=r.title,
+                chunk_index=int(r.chunk_index),
+                page_start=r.page_start,
+                page_end=r.page_end,
+            )
+            for r in rows
+        ]
+
+
+async def _run_exploratory_sensitivity(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    settings: Settings,
+    vector_store: PgVectorStore,
+    embed_semaphore: asyncio.Semaphore,
+    user_id: uuid.UUID,
+    questions: Sequence[EvalQuestion],
+    baseline_records: Sequence[dict[str, object]],
+    top_k: int,
+) -> dict[str, object]:
+    """Run exploratory RRF sensitivity grid (k in 20/60, depth in 20/50/100).
+
+    Clearly labelled exploratory and NEVER used to select the production config.
+    """
+    max_depth = max(_SENSITIVITY_DEPTHS)
+    embedder = get_query_embedder(settings)
+    answerable_qs = [q for q in questions if q.answerable]
+
+    vec_candidates: dict[str, list[SearchResultItem]] = {}
+    lex_candidates: dict[str, list[SearchResultItem]] = {}
+
+    for q in answerable_qs:
+        async with embed_semaphore:
+            query_vec = await asyncio.to_thread(embedder.embed_query, q.question)
+        async with session_factory() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            vec_hits = await vector_store.search(
+                session,
+                user_id=user_id,
+                query_vector=query_vec,
+                model=embedder.model_name,
+                top_k=max_depth,
+                ef_search=settings.hnsw_ef_search,
+                iterative_scan=settings.hnsw_iterative_scan,
+                max_scan_tuples=settings.hnsw_max_scan_tuples,
+                strategy=settings.vector_search_strategy,
+            )
+            vec_candidates[q.id] = [
+                SearchResultItem(
+                    chunk_id=h.chunk_id,
+                    document_id=h.document_id,
+                    document_title=h.document_title,
+                    page_start=h.page_start,
+                    page_end=h.page_end,
+                    char_start=h.char_start,
+                    char_end=h.char_end,
+                    score=h.score,
+                    snippet=build_plain_snippet(h.content, q.question),
+                )
+                for h in vec_hits
+            ]
+            lex_resp = await _eval_keyword_or_search(
+                session,
+                user_id=user_id,
+                query=q.question,
+                top_k=max_depth,
+            )
+            lex_candidates[q.id] = list(lex_resp.items)
+
+    grid: dict[str, object] = {}
+    for k_val in _SENSITIVITY_KS:
+        for depth in _SENSITIVITY_DEPTHS:
+            label = f"hybrid_rrf_k{k_val}_d{depth}"
+            recs: list[dict[str, object]] = []
+            for q in answerable_qs:
+                fused = fuse_reciprocal_rank(
+                    vec_candidates[q.id][:depth],
+                    lex_candidates[q.id][:depth],
+                    k=k_val,
+                    top_k=top_k,
+                )
+                first_page_rank: int | None = None
+                first_doc_rank: int | None = None
+                for rank_idx, item in enumerate(fused, start=1):
+                    if first_doc_rank is None and is_doc_hit(item, q.expected):
+                        first_doc_rank = rank_idx
+                    if first_page_rank is None and is_page_hit(item, q.expected):
+                        first_page_rank = rank_idx
+                        break
+                recs.append(
+                    {
+                        "id": q.id,
+                        "prefix": q.prefix,
+                        "first_page_hit_rank": first_page_rank,
+                        "first_doc_hit_rank": first_doc_rank,
+                    }
+                )
+            paired = compute_paired_comparison(
+                recs,
+                baseline_records,
+                comparison_type="exploratory",
+            )
+            grid[label] = {
+                "rrf_k": k_val,
+                "candidate_depth": depth,
+                "comparison_type": "exploratory",
+                "overall": _summarize_answerable_group(recs),
+                "paired_vs_vector_prefix_auto": paired,
+            }
+
+    return {
+        "comparison_type": "exploratory",
+        "note": "Exploratory sensitivity grid only; never used to choose production config.",
+        "grid": grid,
+    }
 
 
 async def _resolve_user_and_titles(
@@ -510,6 +971,7 @@ async def run_evaluation(
     repeats: int = 3,
     modes: Sequence[EvalModeSpec] = DEFAULT_MODES,
     misses_out: Path | None = None,
+    include_sensitivity: bool = False,
 ) -> dict[str, object]:
     """Run read-only evaluation across all configured modes and return aggregate-only summary."""
     engine = create_engine(settings)
@@ -521,12 +983,17 @@ async def run_evaluation(
             user_id=user_id,
         )
         validate_expected_titles(questions, available_titles)
+        chunk_positions = await _load_chunk_positions(session_factory, user_id=resolved_uid)
 
         vector_store = PgVectorStore()
         embed_semaphore = asyncio.Semaphore(settings.query_embedding_max_concurrency)
         warmup_qs = list(questions[: min(3, len(questions))])
 
-        mode_summaries: dict[str, object] = {}
+        mode_summaries: dict[str, dict[str, object]] = {}
+        mode_records: dict[str, list[dict[str, object]]] = {}
+        baseline_miss_entries: list[
+            tuple[EvalQuestion, int | None, Sequence[SearchResultItem]]
+        ] = []
         miss_rows: list[dict[str, object]] = []
 
         for spec in modes:
@@ -599,6 +1066,9 @@ async def run_evaluation(
                     if first_page_rank == 1:
                         correct_top1_scores.append(top1_score)
 
+                    if spec.name == _BASELINE_MODE_NAME:
+                        baseline_miss_entries.append((q, first_page_rank, items))
+
                     if first_page_rank is None or first_page_rank > 1:
                         miss_rows.append(
                             {
@@ -611,14 +1081,15 @@ async def run_evaluation(
                                     {"document": e.document, "pages": list(e.pages)}
                                     for e in q.expected
                                 ],
-                                "returned_top5": [
+                                "returned_top10": [
                                     {
+                                        "chunk_id": str(it.chunk_id),
                                         "document": it.document_title,
                                         "page_start": it.page_start,
                                         "page_end": it.page_end,
-                                        "score": round(it.score, 4),
+                                        "score": round(it.score, 6),
                                     }
-                                    for it in items[:5]
+                                    for it in items[:10]
                                 ],
                             }
                         )
@@ -633,17 +1104,17 @@ async def run_evaluation(
                 "n_unanswerable": len(unanswerable_top1_scores),
                 "zero_result_count": unanswerable_zero_results,
                 "top1_score_min": (
-                    round(min(unanswerable_nonzero_scores), 4)
+                    round(min(unanswerable_nonzero_scores), 6)
                     if unanswerable_nonzero_scores
                     else None
                 ),
                 "top1_score_median": (
-                    round(statistics.median(unanswerable_nonzero_scores), 4)
+                    round(statistics.median(unanswerable_nonzero_scores), 6)
                     if unanswerable_nonzero_scores
                     else None
                 ),
                 "top1_score_max": (
-                    round(max(unanswerable_nonzero_scores), 4)
+                    round(max(unanswerable_nonzero_scores), 6)
                     if unanswerable_nonzero_scores
                     else None
                 ),
@@ -660,6 +1131,7 @@ async def run_evaluation(
                 for prefix, recs in sorted(by_prefix.items())
             }
 
+            mode_records[spec.name] = answerable_records
             mode_summaries[spec.name] = {
                 "overall": _summarize_answerable_group(answerable_records),
                 "by_prefix": grouped_metrics,
@@ -671,6 +1143,50 @@ async def run_evaluation(
                     "p95": _percentile(latencies_ms, 95.0),
                 },
             }
+
+        # Paired bootstrap CIs vs vector_prefix_auto (only hybrid_rrf_k60_d50 is confirmatory).
+        confirmatory_verdict: dict[str, object] | None = None
+        if _BASELINE_MODE_NAME in mode_records:
+            base_recs = mode_records[_BASELINE_MODE_NAME]
+            for mode_name, recs in mode_records.items():
+                if mode_name == _BASELINE_MODE_NAME:
+                    continue
+                comp_type = (
+                    "confirmatory" if mode_name == _CONFIRMATORY_HYBRID_MODE_NAME else "exploratory"
+                )
+                paired = compute_paired_comparison(
+                    recs,
+                    base_recs,
+                    comparison_type=comp_type,
+                )
+                mode_summaries[mode_name]["paired_vs_vector_prefix_auto"] = paired
+                if mode_name == _CONFIRMATORY_HYBRID_MODE_NAME:
+                    lat_block = mode_summaries[mode_name]["latency_ms"]
+                    assert isinstance(lat_block, dict)  # noqa: S101
+                    paired_overall = paired["overall"]
+                    assert isinstance(paired_overall, dict)  # noqa: S101
+                    confirmatory_verdict = evaluate_adoption_verdict(
+                        paired_overall,
+                        p95_latency_ms=float(lat_block["p95"]),
+                    )
+                    mode_summaries[mode_name]["adoption_verdict"] = confirmatory_verdict
+
+        miss_categories: dict[str, object] | None = None
+        if baseline_miss_entries:
+            miss_categories = categorise_misses_counts(baseline_miss_entries, chunk_positions)
+
+        exploratory_sensitivity: dict[str, object] | None = None
+        if include_sensitivity and _BASELINE_MODE_NAME in mode_records:
+            exploratory_sensitivity = await _run_exploratory_sensitivity(
+                session_factory,
+                settings=settings,
+                vector_store=vector_store,
+                embed_semaphore=embed_semaphore,
+                user_id=resolved_uid,
+                questions=questions,
+                baseline_records=mode_records[_BASELINE_MODE_NAME],
+                top_k=top_k,
+            )
 
         if misses_out is not None:
             misses_out.parent.mkdir(parents=True, exist_ok=True)
@@ -685,7 +1201,7 @@ async def run_evaluation(
             key = "answerable" if q.answerable else "unanswerable"
             prefix_counts[q.prefix][key] += 1
 
-        return {
+        report: dict[str, object] = {
             "total_questions": len(questions),
             "answerable_questions": sum(1 for q in questions if q.answerable),
             "unanswerable_questions": sum(1 for q in questions if not q.answerable),
@@ -695,13 +1211,20 @@ async def run_evaluation(
             "warmup_queries_discarded": len(warmup_qs),
             "modes": mode_summaries,
         }
+        if confirmatory_verdict is not None:
+            report["confirmatory_adoption_verdict"] = confirmatory_verdict
+        if miss_categories is not None:
+            report["vector_prefix_auto_miss_categories"] = miss_categories
+        if exploratory_sensitivity is not None:
+            report["exploratory_sensitivity"] = exploratory_sensitivity
+        return report
     finally:
         await engine.dispose()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only search quality and latency evaluation runner (Phase 3.4)."
+        description="Read-only search quality and latency evaluation runner (Phase 3.4 / 3.4b)."
     )
     parser.add_argument(
         "--questions",
@@ -724,6 +1247,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional local/git-ignored JSONL path for per-question misses.",
     )
+    parser.add_argument(
+        "--include-sensitivity",
+        action="store_true",
+        help="Include exploratory RRF sensitivity table (k=20/60, depth=20/50/100).",
+    )
     args = parser.parse_args(argv)
 
     questions = load_questions(args.questions)
@@ -738,6 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
         top_k=args.top_k,
         repeats=args.repeats,
         misses_out=args.misses_out,
+        include_sensitivity=args.include_sensitivity,
     )
     if sys.platform == "win32":
         report = asyncio.run(coro, loop_factory=asyncio.SelectorEventLoop)
