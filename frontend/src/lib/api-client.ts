@@ -19,6 +19,8 @@ import type {
   DocumentItem,
   DocumentListResponse,
   IngestionJobItem,
+  SearchRequest,
+  SearchResponse,
   User,
 } from "@/lib/types";
 
@@ -300,10 +302,18 @@ export interface ApiFetchOptions {
   /** Rebuilds the request body on retry (required for multipart FormData uploads). */
   bodyFactory?: () => BodyInit;
   skipAuthRefresh?: boolean;
+  signal?: AbortSignal;
 }
 
 export async function apiFetch(path: string, options: ApiFetchOptions = {}): Promise<Response> {
-  const { method = "GET", headers = {}, body, bodyFactory, skipAuthRefresh = false } = options;
+  const {
+    method = "GET",
+    headers = {},
+    body,
+    bodyFactory,
+    skipAuthRefresh = false,
+    signal,
+  } = options;
   const isAuthPath = path.startsWith("/api/v1/auth/");
   const startedAt = Date.now();
   const startedUserId = getCurrentUserId();
@@ -317,8 +327,12 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
         body: requestBody,
         credentials: "same-origin",
         cache: "no-store",
+        signal,
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw err;
+      }
       throw new ApiError(
         "Network error contacting MindVault API. Please check your connection and retry.",
         0,
@@ -434,6 +448,10 @@ export async function listDocuments(
   const params = new URLSearchParams({ limit: String(limit) });
   if (cursor) params.set("cursor", cursor);
   return apiJson<DocumentListResponse>(`/api/v1/documents?${params.toString()}`);
+}
+
+export async function getDocument(documentId: string): Promise<DocumentItem> {
+  return apiJson<DocumentItem>(`/api/v1/documents/${documentId}`);
 }
 
 export async function uploadDocument(file: File, title?: string): Promise<DocumentItem> {
@@ -560,5 +578,19 @@ export async function removeDocumentFromCollection(
 ): Promise<void> {
   await apiFetch(`/api/v1/collections/${collectionId}/documents/${documentId}`, {
     method: "DELETE",
+  });
+}
+
+// --- Search API ---
+
+export async function searchDocuments(
+  payload: SearchRequest,
+  signal?: AbortSignal,
+): Promise<SearchResponse> {
+  return apiJson<SearchResponse>("/api/v1/search", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
   });
 }

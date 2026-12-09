@@ -52,19 +52,22 @@ export function ProtectedShell({ children }: { children: ReactNode }) {
     <div className="flex min-h-screen flex-col">
       <header className="border-b border-zinc-200 dark:border-zinc-800">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-4 px-6 py-3">
-          <div className="flex items-center gap-6">
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
             <Link
               href="/documents"
               className="text-base font-semibold tracking-tight focus-visible:outline-2 focus-visible:outline-offset-2"
             >
               MindVault AI
             </Link>
-            <nav aria-label="Main navigation" className="flex items-center gap-1">
+            <nav aria-label="Main navigation" className="flex flex-wrap items-center gap-1">
               <Link href="/documents" className={navLinkClass("/documents")}>
                 Documents
               </Link>
               <Link href="/collections" className={navLinkClass("/collections")}>
                 Collections
+              </Link>
+              <Link href="/search" className={navLinkClass("/search")}>
+                Search
               </Link>
             </nav>
           </div>

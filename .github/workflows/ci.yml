@@ -184,6 +184,7 @@ jobs:
           MINDVAULT_JWT_SECRET=${JWT_SECRET}
           MINDVAULT_COOKIE_SECURE=false
           MINDVAULT_ALLOWED_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000"]
+          MINDVAULT_EMBEDDING_BACKEND=fake
           EOF
 
       - name: Build and start Compose stack

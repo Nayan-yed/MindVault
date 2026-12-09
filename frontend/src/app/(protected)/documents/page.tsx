@@ -7,6 +7,7 @@ import {
   ApiError,
   deleteDocument,
   downloadDocumentFile,
+  getDocument,
   listDocuments,
   renameDocument,
   reprocessDocument,
@@ -81,6 +82,7 @@ export default function DocumentsPage() {
 
   // Chunk viewer drawer state
   const [viewingDoc, setViewingDoc] = useState<DocumentItem | null>(null);
+  const [viewingResultPage, setViewingResultPage] = useState<number | null>(null);
   const viewerTriggerRef = useRef<HTMLElement | null>(null);
 
   // Bounded polling state (only active when latest_job_status is queued/running)
@@ -118,6 +120,32 @@ export default function DocumentsPage() {
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const docId = params.get("doc");
+    if (!docId) return;
+    const rawPage = params.get("page");
+    const parsedPage = rawPage ? Number(rawPage) : null;
+    const validPage =
+      parsedPage !== null && Number.isInteger(parsedPage) && parsedPage >= 1 ? parsedPage : null;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const fetched = await getDocument(docId);
+        if (cancelled) return;
+        setViewingDoc(fetched);
+        setViewingResultPage(validPage);
+      } catch {
+        // Ignore unknown or inaccessible doc IDs in URL params.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const hasActiveJobs = docs.some(isJobActive);
 
@@ -596,7 +624,11 @@ export default function DocumentsPage() {
         <ChunkViewerDrawer
           key={viewingDoc.id}
           doc={viewingDoc}
-          onClose={() => setViewingDoc(null)}
+          resultPage={viewingResultPage}
+          onClose={() => {
+            setViewingDoc(null);
+            setViewingResultPage(null);
+          }}
           returnFocusTo={viewerTriggerRef.current}
         />
       ) : null}
