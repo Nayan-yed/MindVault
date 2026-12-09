@@ -1,0 +1,173 @@
+<#
+.SYNOPSIS
+    Interactive smoke-test script for MindVault grounded Q&A (POST /api/v1/conversations/{id}/messages).
+
+.DESCRIPTION
+    Prompts for email and password (SecureString; never stored or logged), logs in with
+    the required Origin header, ensures cloud LLM consent is enabled on the account
+    (unless -SkipConsent is passed), creates a conversation, sends each question argument,
+    and prints the verdict, status, answer, and citation document titles/pages locally.
+
+.EXAMPLE
+    .\backend\scripts\rag_smoke.ps1 "What are the main topics in module 3?"
+#>
+
+[CmdletBinding()]
+param(
+    [string]$BaseUrl = "http://127.0.0.1:3000",
+    [string]$Origin = "http://localhost:3000",
+    [switch]$SkipConsent,
+    [Parameter(Mandatory = $true, Position = 0, ValueFromRemainingArguments = $true)]
+    [string[]]$Questions
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+function Invoke-Utf8JsonRequest {
+    param(
+        [ValidateSet("Post", "Patch", "Get")]
+        [string]$Method,
+        [string]$Uri,
+        [hashtable]$Headers,
+        [string]$Body,
+        [Microsoft.PowerShell.Commands.WebRequestSession]$WebSession,
+        [switch]$CreateSession
+    )
+    $params = @{
+        Method          = $Method
+        Uri             = $Uri
+        Headers         = $Headers
+        UseBasicParsing = $true
+    }
+    if ($null -ne $Body -and $Body.Length -gt 0) {
+        $params["ContentType"] = "application/json; charset=utf-8"
+        $params["Body"] = [System.Text.Encoding]::UTF8.GetBytes($Body)
+    }
+
+    if ($CreateSession) {
+        $resp = Invoke-WebRequest @params -SessionVariable newSession
+        $jsonText = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
+        return [PSCustomObject]@{
+            Data    = ($jsonText | ConvertFrom-Json)
+            Session = $newSession
+        }
+    }
+    else {
+        $resp = Invoke-WebRequest @params -WebSession $WebSession
+        $jsonText = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
+        return ($jsonText | ConvertFrom-Json)
+    }
+}
+
+$email = Read-Host "Email"
+$securePass = Read-Host "Password" -AsSecureString
+
+$bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($securePass)
+try {
+    $plainPass = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    $loginBody = @{ email = $email; password = $plainPass } | ConvertTo-Json -Compress
+}
+finally {
+    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    $plainPass = $null
+}
+
+$base = $BaseUrl.TrimEnd("/")
+$headers = @{
+    "Origin" = $Origin
+}
+
+$loginResult = Invoke-Utf8JsonRequest `
+    -Method "Post" `
+    -Uri "$base/api/v1/auth/login" `
+    -Headers $headers `
+    -Body $loginBody `
+    -CreateSession
+$loginBody = $null
+$loginResp = $loginResult.Data
+$session = $loginResult.Session
+
+Write-Host "Authenticated as $($loginResp.email)." -ForegroundColor Green
+
+if (-not $SkipConsent) {
+    $consentBody = @{ llm_cloud_consent = $true } | ConvertTo-Json -Compress
+    $null = Invoke-Utf8JsonRequest `
+        -Method "Patch" `
+        -Uri "$base/api/v1/users/me" `
+        -Headers $headers `
+        -Body $consentBody `
+        -WebSession $session
+    Write-Host "Cloud LLM consent confirmed (llm_cloud_consent=true)." -ForegroundColor DarkGray
+}
+
+$conv = Invoke-Utf8JsonRequest `
+    -Method "Post" `
+    -Uri "$base/api/v1/conversations" `
+    -Headers $headers `
+    -Body "{}" `
+    -WebSession $session
+
+Write-Host "Created conversation $($conv.id)." -ForegroundColor DarkGray
+
+foreach ($q in $Questions) {
+    Write-Host ""
+    Write-Host ("=" * 80) -ForegroundColor Cyan
+    Write-Host "Question: $q" -ForegroundColor Cyan
+
+    $msgBody = @{ content = $q } | ConvertTo-Json -Compress
+    try {
+        $exchange = Invoke-Utf8JsonRequest `
+            -Method "Post" `
+            -Uri "$base/api/v1/conversations/$($conv.id)/messages" `
+            -Headers $headers `
+            -Body $msgBody `
+            -WebSession $session
+    }
+    catch {
+        $errStream = $_.Exception.Response.GetResponseStream()
+        if ($null -ne $errStream) {
+            $reader = New-Object System.IO.StreamReader($errStream, [System.Text.Encoding]::UTF8)
+            $errBody = $reader.ReadToEnd()
+            Write-Host "  ERROR: $errBody" -ForegroundColor Red
+        }
+        else {
+            Write-Host "  ERROR: $($_.Exception.Message)" -ForegroundColor Red
+        }
+        continue
+    }
+
+    $asst = $exchange.assistant_message
+    $verdict = if ($asst.verdict) { $asst.verdict } else { "none" }
+    Write-Host ("  Status: {0} | Verdict: {1} | Model: {2}" -f $asst.status, $verdict, $asst.model_id) -ForegroundColor Yellow
+    if ($null -ne $asst.latency_ms) {
+        Write-Host ("  Tokens: prompt={0}, completion={1}, thinking={2} | Latency: {3} ms" -f `
+                $asst.prompt_tokens, $asst.completion_tokens, $asst.thinking_tokens, $asst.latency_ms) -ForegroundColor DarkGray
+    }
+    Write-Host ""
+    Write-Host $asst.content
+
+    if ($asst.citations -and $asst.citations.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  Citations:" -ForegroundColor Green
+        foreach ($cit in $asst.citations) {
+            $pages = if ($null -ne $cit.page_start) {
+                if ($cit.page_end -and $cit.page_end -ne $cit.page_start) {
+                    "p.$($cit.page_start)-$($cit.page_end)"
+                }
+                else {
+                    "p.$($cit.page_start)"
+                }
+            }
+            else {
+                "p.-"
+            }
+            Write-Host ("    [{0}] {1} ({2}) [{3}]" -f $cit.marker, $cit.document_title_snapshot, $pages, $cit.source_status) -ForegroundColor Gray
+        }
+    }
+    else {
+        Write-Host ""
+        Write-Host "  Citations: (none)" -ForegroundColor DarkGray
+    }
+}
