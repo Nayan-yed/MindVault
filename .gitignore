@@ -8,6 +8,7 @@ uploads/
 storage/
 backend/uploads/
 backend/storage/
+backend/.eval_outputs/
 
 # --- Python ---
 __pycache__/
