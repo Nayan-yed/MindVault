@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, PostgresDsn, SecretStr, field_validator
+from pydantic import Field, PostgresDsn, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -132,6 +132,14 @@ class Settings(BaseSettings):
         if len(value.get_secret_value()) < 32:
             raise ValueError("MINDVAULT_JWT_SECRET must be at least 32 characters long")
         return value
+
+    @model_validator(mode="after")
+    def _reject_fake_embedder_outside_dev_or_test(self) -> "Settings":
+        if self.embedding_backend == "fake" and self.environment not in ("development", "test"):
+            raise ValueError(
+                "MINDVAULT_EMBEDDING_BACKEND=fake is only allowed in development or test"
+            )
+        return self
 
 
 @lru_cache

@@ -716,3 +716,21 @@ async def test_vector_search_strategy_exact_forces_exact_scan(
             bmp_flag = (await session.execute(sa_text("SHOW enable_bitmapscan"))).scalar_one()
             assert idx_flag == "off"
             assert bmp_flag == "off"
+
+
+def test_fake_embedding_backend_rejected_in_production() -> None:
+    """MINDVAULT_EMBEDDING_BACKEND=fake must only be permitted in development or test."""
+    from pydantic import ValidationError
+
+    assert (
+        make_settings(environment="development", embedding_backend="fake").embedding_backend
+        == "fake"
+    )
+    assert make_settings(environment="test", embedding_backend="fake").embedding_backend == "fake"
+    assert (
+        make_settings(environment="production", embedding_backend="onnx").embedding_backend
+        == "onnx"
+    )
+
+    with pytest.raises(ValidationError, match="MINDVAULT_EMBEDDING_BACKEND=fake"):
+        make_settings(environment="production", embedding_backend="fake")
