@@ -208,3 +208,27 @@ Paired bootstrap 95% CIs on per-question differences (`hybrid_rrf_k60_d50 - vect
 
 All six exploratory settings have paired `ΔMRR@10` 95% CIs that straddle zero, reinforcing the **`NOT ADOPTED`** decision.
 
+---
+
+## 8. How to Add Evaluation Questions
+
+### Storage & Privacy Rules
+- **Keep question files strictly outside the repository** (for example, `C:\mindvault-samples\eval\questions.all.jsonl`). Never commit question files, document titles, or chunk excerpts to Git, and never bake them into Docker images.
+- Mount the external directory read-only (`-v C:\mindvault-samples\eval:/eval:ro`) when running `app.eval.search_eval`.
+- Per-question misses (which contain document titles) must only be written to a local git-ignored path (`--misses-out /eval-out/misses.jsonl`, mapped to `backend/.eval_outputs/`). Only aggregate numbers may be committed to `docs/search-eval-baseline.md`.
+
+### JSONL Format
+One JSON object per line (UTF-8, with or without BOM):
+
+```json
+{"id": "q01", "question": "Paraphrased question answerable from a single passage?", "expected": [{"document": "Exact Document Title", "pages": [4, 5]}], "answerable": true}
+{"id": "r26", "question": "In-domain topic question not answered in your corpus?", "expected": [], "answerable": false}
+```
+
+### Authoring Guidelines
+1. **Unique IDs with prefix grouping:** Use a consistent alphabetic prefix (e.g., `q01..`, `r01..`) so the runner can report subgroup metrics automatically. Duplicate IDs fail validation.
+2. **Exact Unicode document titles:** `expected[].document` must match `documents.title` in the target account character-for-character (including Unicode en-dashes `–`). The runner fails loudly listing any unknown title before running queries.
+3. **1-based expected pages:** `expected[].pages` must be a non-empty list of integers `>= 1` for `answerable: true`, and `expected` must be `[]` for `answerable: false`.
+4. **Paraphrase, don't copy:** Write questions in your own words rather than copying verbatim phrases from the chunk so lexical overlap does not artificially inflate recall.
+5. **Include in-domain unanswerables:** Add questions about topics mentioned in your library that are not actually answered by your documents (`answerable: false, expected: []`) to test abstention diagnostics.
+
