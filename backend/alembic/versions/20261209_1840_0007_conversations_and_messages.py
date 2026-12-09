@@ -80,6 +80,7 @@ def upgrade() -> None:
             server_default=sa.text("gen_random_uuid()"),
             nullable=False,
         ),
+        sa.Column("seq", sa.BigInteger(), sa.Identity(always=True), nullable=False),
         sa.Column("conversation_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("user_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("role", sa.Text(), nullable=False),
@@ -143,15 +144,38 @@ def upgrade() -> None:
         ),
     )
     op.create_index(
-        "ix_messages_conversation_created_id",
+        "ix_messages_conversation_seq",
         "messages",
-        ["conversation_id", "created_at", "id"],
+        ["conversation_id", "seq"],
+    )
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION bump_conversation_updated_at()
+        RETURNS TRIGGER AS $$
+        BEGIN
+            UPDATE conversations
+            SET updated_at = clock_timestamp()
+            WHERE id = NEW.conversation_id AND user_id = NEW.user_id;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_messages_bump_conversation_updated_at
+        AFTER INSERT ON messages
+        FOR EACH ROW
+        EXECUTE FUNCTION bump_conversation_updated_at();
+        """
     )
 
 
 def downgrade() -> None:
-    op.drop_index("ix_messages_conversation_created_id", table_name="messages")
+    op.execute("DROP TRIGGER IF EXISTS trg_messages_bump_conversation_updated_at ON messages;")
+    op.execute("DROP FUNCTION IF EXISTS bump_conversation_updated_at();")
+    op.drop_index("ix_messages_conversation_seq", table_name="messages", if_exists=True)
     op.drop_table("messages")
     op.execute("DROP TRIGGER IF EXISTS trg_conversations_set_updated_at ON conversations;")
-    op.drop_index("ix_conversations_user_updated_id", table_name="conversations")
+    op.drop_index("ix_conversations_user_updated_id", table_name="conversations", if_exists=True)
     op.drop_table("conversations")

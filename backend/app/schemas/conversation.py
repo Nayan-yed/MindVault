@@ -76,6 +76,7 @@ class MessageResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    seq: int
     conversation_id: uuid.UUID
     role: MessageRole
     content: str

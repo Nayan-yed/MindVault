@@ -1,5 +1,7 @@
 """Conversation & message CRUD business logic (Phase 4.2 — no LLM calls)."""
 
+import base64
+import json
 import re
 import uuid
 
@@ -145,6 +147,23 @@ async def delete_conversation(
     await session.commit()
 
 
+def _encode_seq_cursor(seq: int) -> str:
+    raw = json.dumps({"s": seq}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _decode_seq_cursor(cursor: str) -> int:
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+        seq = data["s"]
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+            raise ValueError("invalid seq")
+        return seq
+    except Exception as exc:
+        raise AppError("Invalid pagination cursor", code="invalid_cursor", status_code=400) from exc
+
+
 async def list_messages(
     session: AsyncSession,
     *,
@@ -162,22 +181,16 @@ async def list_messages(
             Message.conversation_id == conversation_id,
             Message.user_id == user_id,
         )
-        .order_by(Message.created_at.asc(), Message.id.asc())
+        .order_by(Message.seq.asc())
         .limit(limit + 1)
     )
     if cursor is not None:
-        cursor_created, cursor_id = decode_cursor(cursor)
-        stmt = stmt.where(
-            or_(
-                Message.created_at > cursor_created,
-                and_(Message.created_at == cursor_created, Message.id > cursor_id),
-            )
-        )
+        cursor_seq = _decode_seq_cursor(cursor)
+        stmt = stmt.where(Message.seq > cursor_seq)
 
     rows = list((await session.execute(stmt)).scalars().all())
     next_cursor: str | None = None
     if len(rows) > limit:
         rows = rows[:limit]
-        last = rows[-1]
-        next_cursor = encode_cursor(last.created_at, last.id)
+        next_cursor = _encode_seq_cursor(rows[-1].seq)
     return rows, next_cursor
