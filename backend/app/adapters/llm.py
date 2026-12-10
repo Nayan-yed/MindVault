@@ -287,11 +287,16 @@ def require_llm_consent(
     user_settings: Mapping[str, object] | None,
     *,
     provider_name: str,
+    bypass_for_dry_run: bool = False,
 ) -> None:
-    """Enforce per-user cloud LLM consent; FakeLLMProvider is exempt."""
-    if provider_name == "fake":
+    """Enforce per-user cloud LLM consent on all API providers (including ``fake``).
+
+    Only offline CLI dry-runs (``rag_eval --dry-run``) may pass
+    ``bypass_for_dry_run=True`` when ``provider_name == "fake"``.
+    """
+    if bypass_for_dry_run and provider_name == "fake":
         return
-    consented = bool((user_settings or {}).get(LLM_CLOUD_CONSENT_SETTING_KEY, False))
+    consented = (user_settings or {}).get(LLM_CLOUD_CONSENT_SETTING_KEY) is True
     if not consented:
         raise LLMConsentRequiredError()
 

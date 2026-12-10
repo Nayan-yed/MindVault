@@ -30,13 +30,22 @@ from app.models.message import Message
 from tests.conftest import TEST_ORIGIN, _client_for, make_settings
 
 
-async def _register(client: httpx.AsyncClient, email: str) -> uuid.UUID:
+async def _register(
+    client: httpx.AsyncClient, email: str, *, grant_consent: bool = True
+) -> uuid.UUID:
     resp = await client.post(
         "/api/v1/auth/register",
         json={"email": email, "password": "StrongPassword123!"},
         headers={"Origin": TEST_ORIGIN},
     )
     assert resp.status_code == 201
+    if grant_consent:
+        consent = await client.patch(
+            "/api/v1/users/me",
+            json={"llm_cloud_consent": True},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert consent.status_code == 200
     return uuid.UUID(resp.json()["id"])
 
 
@@ -164,7 +173,7 @@ class _PoolCheckingProvider(_RecordingFakeProvider):
 async def test_patch_users_me_consent_grant_and_revoke(tmp_path: Path, clean_db: None) -> None:
     app = create_app(make_settings(upload_dir=tmp_path / "uploads"))
     async for client in _client_for(app):
-        await _register(client, "consent-toggle@example.com")
+        await _register(client, "consent-toggle@example.com", grant_consent=False)
 
         me_before = await client.get("/api/v1/users/me")
         assert me_before.status_code == 200
@@ -200,7 +209,7 @@ async def test_rag_cloud_consent_required_when_provider_is_gemini(
 ) -> None:
     app = create_app(make_settings(upload_dir=tmp_path / "uploads"))
     async for client in _client_for(app):
-        user_id = await _register(client, "cloud-consent@example.com")
+        user_id = await _register(client, "cloud-consent@example.com", grant_consent=False)
         await _seed_indexed_document(
             db_session,
             user_id=user_id,
@@ -917,3 +926,91 @@ async def test_rag_daily_slot_kept_on_processed_outcomes(
         )
         assert second.status_code == 429
         assert second.json()["error"]["code"] == "llm_user_daily_limit_reached"
+
+
+@pytest.mark.asyncio
+async def test_rag_cloud_consent_required_even_with_fake_provider(
+    tmp_path: Path, db_session: AsyncSession
+) -> None:
+    """API enforces llm_cloud_consent even with FakeLLMProvider so E2E consent flow is real."""
+    app = create_app(make_settings(upload_dir=tmp_path / "uploads", llm_provider="fake"))
+    async for client in _client_for(app):
+        user_id = await _register(client, "fake-consent@example.com", grant_consent=False)
+        await _seed_indexed_document(
+            db_session,
+            user_id=user_id,
+            title="Fake Consent Doc",
+            sha_char="a",
+            chunks_spec=[("Consent applies even when FakeLLMProvider is active.", 1, 1)],
+        )
+        conv_id = await _create_conversation(client)
+
+        denied = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"content": "Does consent apply to fake provider?"},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert denied.status_code == 403
+        assert denied.json()["error"]["code"] == "llm_consent_required"
+
+        grant = await client.patch(
+            "/api/v1/users/me",
+            json={"llm_cloud_consent": True},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert grant.status_code == 200
+
+        allowed = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"content": "Does consent apply to fake provider?"},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert allowed.status_code == 201
+        assert allowed.json()["assistant_message"]["status"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_rag_retry_after_failure_replaces_failed_turn_without_duplicates(
+    tmp_path: Path, db_session: AsyncSession
+) -> None:
+    """Retrying the same question after a 503/truncated turn leaves zero duplicate questions."""
+    app = create_app(make_settings(upload_dir=tmp_path / "uploads"))
+    async for client in _client_for(app):
+        user_id = await _register(client, "retry-dedup@example.com")
+        await _seed_indexed_document(
+            db_session,
+            user_id=user_id,
+            title="Retry Dedup Doc",
+            sha_char="b",
+            chunks_spec=[("Retries replace failed turns cleanly without duplicates.", 1, 1)],
+        )
+        conv_id = await _create_conversation(client)
+
+        # First attempt fails with 503 -> DB has [user, assistant(failed)].
+        app.state.llm_provider = _ErrorProvider(LLMUnavailableError())
+        first = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"content": "How are retries handled?"},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert first.status_code == 503
+
+        # Retry with the exact same question -> replaces failed pair cleanly.
+        app.state.llm_provider = _RecordingFakeProvider(
+            fixed_response="VERDICT: ANSWERABLE\nRetries replace failed turns cleanly [c1]."
+        )
+        retried = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"content": "How are retries handled?"},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert retried.status_code == 201
+
+        listed = await client.get(f"/api/v1/conversations/{conv_id}/messages")
+        assert listed.status_code == 200
+        items = listed.json()["items"]
+        assert len(items) == 2
+        assert items[0]["role"] == "user"
+        assert items[0]["content"] == "How are retries handled?"
+        assert items[1]["role"] == "assistant"
+        assert items[1]["status"] == "complete"

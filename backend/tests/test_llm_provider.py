@@ -114,16 +114,24 @@ async def test_rate_limit_pacer_enforces_rpm_and_tpm() -> None:
     assert sleeps[0] == pytest.approx(60.0, abs=0.1)
 
 
-def test_consent_gate_and_fake_exemption() -> None:
-    # Fake provider is always exempt.
-    require_llm_consent(None, provider_name="fake")
-    require_llm_consent({"llm_cloud_consent": False}, provider_name="fake")
+def test_consent_gate_required_for_all_providers_including_fake() -> None:
+    # Both cloud and fake providers require explicit llm_cloud_consent=True on API paths.
+    for pname in ("gemini", "fake"):
+        with pytest.raises(LLMConsentRequiredError) as exc_info:
+            require_llm_consent({}, provider_name=pname)
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.code == "llm_consent_required"
 
-    # Cloud provider requires explicit llm_cloud_consent=True.
-    with pytest.raises(LLMConsentRequiredError) as exc_info:
-        require_llm_consent({}, provider_name="gemini")
-    assert exc_info.value.status_code == 403
-    assert exc_info.value.code == "llm_consent_required"
+        with pytest.raises(LLMConsentRequiredError):
+            require_llm_consent({"llm_cloud_consent": False}, provider_name=pname)
+
+        # Explicit True passes.
+        require_llm_consent({"llm_cloud_consent": True}, provider_name=pname)
+
+    # Dry-run bypass is honored ONLY for fake provider.
+    require_llm_consent(None, provider_name="fake", bypass_for_dry_run=True)
+    with pytest.raises(LLMConsentRequiredError):
+        require_llm_consent(None, provider_name="gemini", bypass_for_dry_run=True)
 
     require_llm_consent({"llm_cloud_consent": True}, provider_name="gemini")
 
@@ -827,6 +835,12 @@ def test_all_llm_settings_passed_in_compose_and_documented_in_env_example() -> N
     assert not missing_in_example, (
         f"MINDVAULT_LLM_* fields missing from .env.example: {missing_in_example}"
     )
+
+    # Default provider in Settings, docker-compose.yml, and .env.example must never be "fake".
+    assert Settings.model_fields["llm_provider"].default == "gemini"
+    assert "MINDVAULT_LLM_PROVIDER=fake" not in env_example_text
+    assert api_env.get("MINDVAULT_LLM_PROVIDER") != "fake"
+    assert ":-fake" not in str(api_env.get("MINDVAULT_LLM_PROVIDER", ""))
 
     # Empty strings (as passed by Compose `${VAR:-}`) must normalize to None on optional fields.
     s = make_settings(

@@ -408,7 +408,11 @@ async def run_rag_eval(
         session_factory,
         user_email=user_email,
     )
-    require_llm_consent(user.settings, provider_name=provider.provider_name)
+    require_llm_consent(
+        user.settings,
+        provider_name=provider.provider_name,
+        bypass_for_dry_run=(provider.provider_name == "fake"),
+    )
     validate_expected_titles(questions, active_titles)
 
     vector_store = PgVectorStore()
