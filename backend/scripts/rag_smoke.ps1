@@ -154,20 +154,58 @@ foreach ($q in $Questions) {
             -WebSession $session
     }
     catch {
+        $httpStatus = $null
+        $rawErrBody = $null
+
         $respProp = $_.Exception.PSObject.Properties["Response"]
-        $errStream = if ($null -ne $respProp -and $null -ne $respProp.Value) {
-            $respProp.Value.GetResponseStream()
+        if ($null -ne $respProp -and $null -ne $respProp.Value) {
+            $statusProp = $respProp.Value.PSObject.Properties["StatusCode"]
+            if ($null -ne $statusProp -and $null -ne $statusProp.Value) {
+                $httpStatus = [int]$statusProp.Value
+            }
+            $errStream = $respProp.Value.GetResponseStream()
+            if ($null -ne $errStream) {
+                if ($errStream.CanSeek) {
+                    $errStream.Position = 0
+                }
+                $reader = New-Object System.IO.StreamReader($errStream, [System.Text.Encoding]::UTF8)
+                $rawErrBody = $reader.ReadToEnd()
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($rawErrBody)) {
+            $edProp = $_.PSObject.Properties["ErrorDetails"]
+            if ($null -ne $edProp -and $null -ne $edProp.Value) {
+                $msgProp = $edProp.Value.PSObject.Properties["Message"]
+                if ($null -ne $msgProp) {
+                    $rawErrBody = [string]$msgProp.Value
+                }
+            }
+        }
+
+        $statusLabel = if ($null -ne $httpStatus) { "HTTP $httpStatus" } else { "Request failed" }
+        $parsedErr = $null
+        if (-not [string]::IsNullOrWhiteSpace($rawErrBody)) {
+            try {
+                $parsedErr = $rawErrBody | ConvertFrom-Json
+            }
+            catch {
+                $parsedErr = $null
+            }
+        }
+
+        $errObjProp = if ($null -ne $parsedErr) { $parsedErr.PSObject.Properties["error"] } else { $null }
+        if ($null -ne $errObjProp -and $null -ne $errObjProp.Value) {
+            $codeProp = $errObjProp.Value.PSObject.Properties["code"]
+            $msgProp = $errObjProp.Value.PSObject.Properties["message"]
+            $errCode = if ($null -ne $codeProp) { [string]$codeProp.Value } else { "unknown" }
+            $errMsg = if ($null -ne $msgProp) { [string]$msgProp.Value } else { $rawErrBody }
+            Write-Host ("  ERROR ({0}) [{1}]: {2}" -f $statusLabel, $errCode, $errMsg) -ForegroundColor Red
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($rawErrBody)) {
+            Write-Host ("  ERROR ({0}): {1}" -f $statusLabel, $rawErrBody) -ForegroundColor Red
         }
         else {
-            $null
-        }
-        if ($null -ne $errStream) {
-            $reader = New-Object System.IO.StreamReader($errStream, [System.Text.Encoding]::UTF8)
-            $errBody = $reader.ReadToEnd()
-            Write-Host "  ERROR: $errBody" -ForegroundColor Red
-        }
-        else {
-            Write-Host "  ERROR: $($_.Exception.Message)" -ForegroundColor Red
+            Write-Host ("  ERROR ({0}): {1}" -f $statusLabel, $_.Exception.Message) -ForegroundColor Red
         }
         continue
     }
