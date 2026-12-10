@@ -54,6 +54,7 @@ export default function ChatPage() {
 
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const skipNextLoadConvIdRef = useRef<string | null>(null);
 
   const isSelectedPending = selectedConvId ? Boolean(pendingConvIds[selectedConvId]) : false;
 
@@ -91,6 +92,10 @@ export default function ChatPage() {
 
   useEffect(() => {
     if (!selectedConvId) return;
+    if (skipNextLoadConvIdRef.current === selectedConvId) {
+      skipNextLoadConvIdRef.current = null;
+      return;
+    }
     let cancelled = false;
     void (async () => {
       setLoadingMessages(true);
@@ -128,6 +133,7 @@ export default function ChatPage() {
     setFailedTurn(null);
     try {
       const created = await createConversation();
+      skipNextLoadConvIdRef.current = created.id;
       setConversations((prev) => [created, ...prev]);
       setSelectedConvId(created.id);
       setMessages([]);
@@ -170,6 +176,7 @@ export default function ChatPage() {
         try {
           const created = await createConversation();
           convId = created.id;
+          skipNextLoadConvIdRef.current = created.id;
           setConversations((prev) => [created, ...prev]);
           setSelectedConvId(created.id);
         } catch (err) {
