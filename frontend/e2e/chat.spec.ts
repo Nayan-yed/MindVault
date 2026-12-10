@@ -74,6 +74,10 @@ test.describe("Phase 4.6 Chat UI (non-streaming)", () => {
     await expect(sourceLink).toContainText("Chat E2E Handbook");
     await sourceLink.click();
     await expect(page).toHaveURL(/\/documents\?doc=/);
+    await expect(page.getByRole("dialog", { name: /Chunks: Chat E2E Handbook/ })).toBeVisible({
+      timeout: 15_000,
+    });
+    await page.getByRole("button", { name: "Close" }).click();
 
     // 5. Return to /chat and send a follow-up in the same conversation.
     await page.getByRole("link", { name: "Chat" }).click();
