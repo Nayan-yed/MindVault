@@ -99,8 +99,12 @@ $me = Invoke-Utf8JsonRequest `
     -WebSession $session
 
 $hasConsent = $false
-if ($null -ne $me.settings -and ($me.settings.PSObject.Properties.Name -contains "llm_cloud_consent")) {
-    $hasConsent = ($me.settings.llm_cloud_consent -eq $true)
+$settingsProp = $me.PSObject.Properties["settings"]
+if ($null -ne $settingsProp -and $null -ne $settingsProp.Value) {
+    $consentProp = $settingsProp.Value.PSObject.Properties["llm_cloud_consent"]
+    if ($null -ne $consentProp) {
+        $hasConsent = ($consentProp.Value -eq $true)
+    }
 }
 
 if ($hasConsent) {
@@ -150,7 +154,13 @@ foreach ($q in $Questions) {
             -WebSession $session
     }
     catch {
-        $errStream = $_.Exception.Response.GetResponseStream()
+        $respProp = $_.Exception.PSObject.Properties["Response"]
+        $errStream = if ($null -ne $respProp -and $null -ne $respProp.Value) {
+            $respProp.Value.GetResponseStream()
+        }
+        else {
+            $null
+        }
         if ($null -ne $errStream) {
             $reader = New-Object System.IO.StreamReader($errStream, [System.Text.Encoding]::UTF8)
             $errBody = $reader.ReadToEnd()
@@ -172,10 +182,11 @@ foreach ($q in $Questions) {
     Write-Host ""
     Write-Host $asst.content
 
-    if ($asst.citations -and $asst.citations.Count -gt 0) {
+    $citations = @(if ($null -ne $asst.citations) { $asst.citations })
+    if ($citations.Count -gt 0) {
         Write-Host ""
         Write-Host "  Citations:" -ForegroundColor Green
-        foreach ($cit in $asst.citations) {
+        foreach ($cit in $citations) {
             $pages = if ($null -ne $cit.page_start) {
                 if ($cit.page_end -and $cit.page_end -ne $cit.page_start) {
                     "p.$($cit.page_start)-$($cit.page_end)"
