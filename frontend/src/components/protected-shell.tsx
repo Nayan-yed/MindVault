@@ -69,6 +69,9 @@ export function ProtectedShell({ children }: { children: ReactNode }) {
               <Link href="/search" className={navLinkClass("/search")}>
                 Search
               </Link>
+              <Link href="/chat" className={navLinkClass("/chat")}>
+                Chat
+              </Link>
             </nav>
           </div>
           <div className="flex min-w-0 items-center gap-3 text-sm">
