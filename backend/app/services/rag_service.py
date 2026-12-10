@@ -104,6 +104,89 @@ class RetrievedPassage:
     content: str
 
 
+@dataclass(frozen=True)
+class GroundedReply:
+    """Validated post-LLM outcome shared by production RAG and the eval runner."""
+
+    status: str  # "complete" | "refused"
+    verdict: str  # "answerable" | "unanswerable" | "malformed"
+    content: str
+    citations: list[dict[str, object]]
+    cited_markers_raw: tuple[str, ...]
+    dropped_citation_count: int
+    unanswerable_had_citations: bool
+
+
+def resolve_grounded_reply(
+    raw_text: str,
+    passages: Sequence[RetrievedPassage],
+) -> GroundedReply:
+    """Parse VERDICT + enforce citation invariants for a model reply.
+
+    Rules:
+    * Missing/invalid VERDICT line -> refused / malformed.
+    * VERDICT: UNANSWERABLE -> refused / unanswerable; any cited markers are dropped
+      and stripped from the body (flagged via ``unanswerable_had_citations``).
+    * VERDICT: ANSWERABLE with zero valid citations (uncited or only fabricated markers)
+      -> refused / malformed (never shown as grounded).
+    * VERDICT: ANSWERABLE with >= 1 valid citation -> complete / answerable; fabricated
+      or out-of-scope markers are stripped from the body and dropped from citations.
+    """
+    parsed = parse_verdict_response(raw_text)
+    valid_citations = validate_and_hydrate_citations(parsed.cited_markers, passages)
+
+    if parsed.malformed:
+        return GroundedReply(
+            status="refused",
+            verdict="malformed",
+            content=_REFUSAL_MALFORMED,
+            citations=[],
+            cited_markers_raw=parsed.cited_markers,
+            dropped_citation_count=len(parsed.cited_markers),
+            unanswerable_had_citations=False,
+        )
+
+    if not parsed.answerable:
+        had_cits = len(parsed.cited_markers) > 0
+        cleaned_body = (
+            _strip_invalid_markers(parsed.body, set()) if had_cits else parsed.body
+        ) or _REFUSAL_NO_CONTEXT
+        return GroundedReply(
+            status="refused",
+            verdict="unanswerable",
+            content=cleaned_body,
+            citations=[],
+            cited_markers_raw=parsed.cited_markers,
+            dropped_citation_count=len(parsed.cited_markers),
+            unanswerable_had_citations=had_cits,
+        )
+
+    if not valid_citations:
+        # Citation-presence invariant: ANSWERABLE with no valid citations is malformed,
+        # never shown as grounded.
+        return GroundedReply(
+            status="refused",
+            verdict="malformed",
+            content=_REFUSAL_UNGROUNDED,
+            citations=[],
+            cited_markers_raw=parsed.cited_markers,
+            dropped_citation_count=len(parsed.cited_markers),
+            unanswerable_had_citations=False,
+        )
+
+    valid_marker_set = {str(c["marker"]) for c in valid_citations}
+    dropped = sum(1 for m in parsed.cited_markers if m not in valid_marker_set)
+    return GroundedReply(
+        status="complete",
+        verdict="answerable",
+        content=_strip_invalid_markers(parsed.body, valid_marker_set),
+        citations=valid_citations,
+        cited_markers_raw=parsed.cited_markers,
+        dropped_citation_count=dropped,
+        unanswerable_had_citations=False,
+    )
+
+
 def escape_untrusted_passage(raw_text: str) -> str:
     """Escape XML-like delimiter tags inside retrieved chunk text so data cannot break fencing."""
     return _TAG_ESCAPE_RE.sub(
@@ -253,7 +336,7 @@ async def hydrate_message_responses(
     return responses
 
 
-async def _retrieve_passages(
+async def retrieve_passages(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     settings: Settings,
@@ -261,7 +344,7 @@ async def _retrieve_passages(
     embed_semaphore: asyncio.Semaphore,
     user_id: uuid.UUID,
     query: str,
-    filters: SearchFilters | None,
+    filters: SearchFilters | None = None,
 ) -> list[RetrievedPassage]:
     """TX 2 (short read-only): run execute_search(vector, top_k=5) and cap context at 2,500 tok."""
     async with session_factory() as session:
@@ -382,7 +465,7 @@ async def answer_in_conversation(
         )[0]
 
     # TX 2: retrieve up to 5 active chunks capped at 2,500 tokens (closed before LLM call).
-    passages = await _retrieve_passages(
+    passages = await retrieve_passages(
         session_factory,
         settings=settings,
         vector_store=vector_store,
@@ -485,31 +568,20 @@ async def answer_in_conversation(
         raise
 
     # Parse verdict + validate citations strictly against retrieved passages.
-    parsed = parse_verdict_response(llm_resp.text)
-    valid_citations = validate_and_hydrate_citations(parsed.cited_markers, passages)
-
-    if parsed.malformed:
-        msg_status = "refused"
-        msg_verdict = "malformed"
-        msg_content = _REFUSAL_MALFORMED
-        stored_citations: list[dict[str, object]] = []
-    elif not parsed.answerable:
-        msg_status = "refused"
-        msg_verdict = "unanswerable"
-        msg_content = parsed.body or _REFUSAL_NO_CONTEXT
-        stored_citations = []
-    elif not valid_citations:
-        # Citation-presence invariant: never present an uncited claim as grounded.
-        msg_status = "refused"
-        msg_verdict = "unanswerable"
-        msg_content = _REFUSAL_UNGROUNDED
-        stored_citations = []
-    else:
-        valid_marker_set = {str(c["marker"]) for c in valid_citations}
-        msg_status = "complete"
-        msg_verdict = "answerable"
-        msg_content = _strip_invalid_markers(parsed.body, valid_marker_set)
-        stored_citations = valid_citations
+    resolved = resolve_grounded_reply(llm_resp.text, passages)
+    if resolved.unanswerable_had_citations:
+        logger.warning(
+            "UNANSWERABLE verdict included citations; dropped",
+            extra={
+                "conversation_id": str(conversation_id),
+                "model_id": llm_resp.model,
+                "dropped_citation_count": resolved.dropped_citation_count,
+            },
+        )
+    msg_status = resolved.status
+    msg_verdict = resolved.verdict
+    msg_content = resolved.content
+    stored_citations = resolved.citations
 
     # TX 3: record actual tokens and persist assistant message.
     async with session_factory() as session:
