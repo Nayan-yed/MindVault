@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import Depends, Request, Response
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import AppError
@@ -83,3 +83,14 @@ async def get_current_user(
         raise AppError("Authentication required", code="unauthorized", status_code=401)
 
     return user
+
+
+async def get_current_user_detached(request: Request) -> User:
+    """Authenticate the caller using a short-lived DB session that closes immediately.
+
+    Use this on routes that perform slow external I/O (e.g. LLM calls) so no DB
+    connection or transaction is held open across the external call.
+    """
+    session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+    async with session_factory() as session:
+        return await get_current_user(request, session)

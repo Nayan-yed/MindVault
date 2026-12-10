@@ -375,6 +375,31 @@ async def record_daily_llm_tokens(
     )
 
 
+async def release_daily_llm_call(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    usage_day: date,
+    model: str,
+) -> None:
+    """Decrement a previously reserved daily call slot when no provider answer was processed."""
+    stmt = text(
+        """
+        UPDATE llm_daily_usage
+        SET calls = GREATEST(calls - 1, 0)
+        WHERE user_id = :user_id AND usage_day = :usage_day AND model = :model
+        """
+    )
+    await session.execute(
+        stmt,
+        {
+            "user_id": user_id,
+            "usage_day": usage_day,
+            "model": model,
+        },
+    )
+
+
 # --- GeminiProvider (Google AI Studio REST API via httpx) ---
 
 

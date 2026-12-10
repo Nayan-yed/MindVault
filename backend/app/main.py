@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.adapters.llm import RateLimitPacer
 from app.adapters.storage import LocalFileStorage
 from app.adapters.vector_store import PgVectorStore
 from app.api.v1.router import api_router
@@ -60,6 +61,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.dispatcher = CeleryJobDispatcher(settings.redis_url)
     app.state.vector_store = PgVectorStore()
     app.state.query_embed_semaphore = asyncio.Semaphore(settings.query_embedding_max_concurrency)
+    app.state.llm_pacer = RateLimitPacer(
+        rpm_limit=settings.llm_rpm_limit,
+        tpm_limit=settings.llm_tpm_limit,
+    )
+    app.state.llm_provider = None
 
     register_exception_handlers(app)
     # Middleware order: last added is outermost.

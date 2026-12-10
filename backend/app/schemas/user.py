@@ -28,6 +28,7 @@ class UserUpdateRequest(BaseModel):
 
     display_name: str | None = Field(default=None, max_length=120)
     settings: dict[str, Any] | None = None
+    llm_cloud_consent: bool | None = None
 
     @field_validator("display_name")
     @classmethod
@@ -42,6 +43,8 @@ class UserUpdateRequest(BaseModel):
     def _validate_settings_size(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         if value is None:
             return None
+        if "llm_cloud_consent" in value and not isinstance(value["llm_cloud_consent"], bool):
+            raise ValueError("settings.llm_cloud_consent must be a boolean")
         encoded = json.dumps(value, separators=(",", ":")).encode("utf-8")
         if len(encoded) > MAX_USER_SETTINGS_BYTES:
             raise ValueError(

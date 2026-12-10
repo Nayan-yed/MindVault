@@ -1,12 +1,16 @@
-"""Conversation CRUD and message listing HTTP routes (Phase 4.2 — no LLM calls)."""
+"""Conversation CRUD, message listing, and grounded answering HTTP routes."""
 
+import asyncio
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Response, status
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Depends, Query, Request, Response, status
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.api.v1.deps import get_current_user
+from app.adapters.llm import LLMProvider, RateLimitPacer
+from app.adapters.vector_store import PgVectorStore
+from app.api.v1.deps import get_current_user, get_current_user_detached
+from app.core.config import Settings
 from app.db.session import get_db_session
 from app.models.user import User
 from app.schemas.conversation import (
@@ -14,8 +18,9 @@ from app.schemas.conversation import (
     ConversationListResponse,
     ConversationResponse,
     ConversationUpdateRequest,
+    MessageCreateRequest,
+    MessageExchangeResponse,
     MessageListResponse,
-    MessageResponse,
 )
 from app.services.conversation_service import (
     create_conversation,
@@ -25,6 +30,7 @@ from app.services.conversation_service import (
     list_messages,
     update_conversation,
 )
+from app.services.rag_service import answer_in_conversation, hydrate_message_responses
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -122,7 +128,44 @@ async def list_conversation_messages(
         limit=limit,
         cursor=cursor,
     )
+    items = await hydrate_message_responses(session, user_id=current_user.id, messages=rows)
     return MessageListResponse(
-        items=[MessageResponse.model_validate(r) for r in rows],
+        items=items,
         next_cursor=next_cursor,
+    )
+
+
+@router.post(
+    "/{conversation_id}/messages",
+    response_model=MessageExchangeResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_conversation_message(
+    conversation_id: uuid.UUID,
+    payload: MessageCreateRequest,
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_user_detached)],
+) -> MessageExchangeResponse:
+    settings: Settings = request.app.state.settings
+    session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+    vector_store: PgVectorStore = request.app.state.vector_store
+    embed_semaphore: asyncio.Semaphore = request.app.state.query_embed_semaphore
+    injected_provider: LLMProvider | None = getattr(request.app.state, "llm_provider", None)
+    pacer: RateLimitPacer = request.app.state.llm_pacer
+
+    user_msg, assistant_msg = await answer_in_conversation(
+        session_factory,
+        settings=settings,
+        vector_store=vector_store,
+        embed_semaphore=embed_semaphore,
+        provider=injected_provider,
+        pacer=pacer,
+        user=current_user,
+        conversation_id=conversation_id,
+        content=payload.content,
+        filters=payload.filters,
+    )
+    return MessageExchangeResponse(
+        user_message=user_msg,
+        assistant_message=assistant_msg,
     )
