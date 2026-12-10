@@ -419,6 +419,47 @@ async def retrieve_passages(
     return passages
 
 
+async def _replace_trailing_failed_turn_if_retry(
+    session: AsyncSession,
+    *,
+    conversation_id: uuid.UUID,
+    user_id: uuid.UUID,
+    content: str,
+) -> None:
+    """If the latest turn failed/truncated for the exact same question, replace it on retry.
+
+    Prevents duplicate user questions and orphaned failed assistant rows in the thread
+    and in DB history when a user retries a failed turn.
+    """
+    recent = (
+        (
+            await session.execute(
+                select(Message)
+                .where(
+                    Message.conversation_id == conversation_id,
+                    Message.user_id == user_id,
+                )
+                .order_by(Message.seq.desc())
+                .limit(2)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if len(recent) < 2:
+        return
+    latest_asst, prev_user = recent[0], recent[1]
+    if (
+        latest_asst.role == "assistant"
+        and latest_asst.status in ("failed", "truncated")
+        and prev_user.role == "user"
+        and prev_user.content == content
+    ):
+        await session.delete(latest_asst)
+        await session.delete(prev_user)
+        await session.flush()
+
+
 async def answer_in_conversation(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -449,6 +490,13 @@ async def answer_in_conversation(
         )
         if conv.title == DEFAULT_CONVERSATION_TITLE:
             conv.title = derive_conversation_title(content)
+
+        await _replace_trailing_failed_turn_if_retry(
+            session,
+            conversation_id=conv.id,
+            user_id=user.id,
+            content=content,
+        )
 
         user_msg = Message(
             conversation_id=conv.id,

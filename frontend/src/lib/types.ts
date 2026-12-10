@@ -142,3 +142,59 @@ export interface SearchResponse {
   total_returned: number;
   items: SearchResultItem[];
 }
+
+// --- Chat & Conversations (Phase 4) ---
+
+export type CitationSourceStatus = "active" | "updated" | "removed";
+export type MessageRole = "user" | "assistant";
+export type MessageStatus = "complete" | "failed" | "truncated" | "refused" | "streaming";
+export type MessageVerdict = "answerable" | "unanswerable" | "malformed";
+
+export interface MessageCitation {
+  document_id: string;
+  document_title_snapshot: string;
+  document_version: number | null;
+  page_start: number | null;
+  page_end: number | null;
+  marker: string;
+  source_status: CitationSourceStatus;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  seq: number;
+  conversation_id: string;
+  role: MessageRole;
+  content: string;
+  status: MessageStatus;
+  verdict: MessageVerdict | null;
+  model_id: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  thinking_tokens: number | null;
+  latency_ms: number | null;
+  citations: MessageCitation[];
+  created_at: string;
+}
+
+export interface MessageListResponse {
+  items: ChatMessageItem[];
+  next_cursor: string | null;
+}
+
+export interface MessageExchangeResponse {
+  user_message: ChatMessageItem;
+  assistant_message: ChatMessageItem;
+}
+
+export interface ConversationItem {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConversationListResponse {
+  items: ConversationItem[];
+  next_cursor: string | null;
+}

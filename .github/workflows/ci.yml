@@ -144,6 +144,10 @@ jobs:
         working-directory: frontend
         run: npm run typecheck
 
+      - name: Unit tests
+        working-directory: frontend
+        run: npm run test:unit
+
       - name: Production build
         working-directory: frontend
         run: npm run build
@@ -185,6 +189,7 @@ jobs:
           MINDVAULT_COOKIE_SECURE=false
           MINDVAULT_ALLOWED_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000"]
           MINDVAULT_EMBEDDING_BACKEND=fake
+          MINDVAULT_LLM_PROVIDER=fake
           EOF
 
       - name: Build and start Compose stack

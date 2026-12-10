@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
+    "test:unit": "node --test src/lib/chat-errors.test.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {

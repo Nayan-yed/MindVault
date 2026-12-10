@@ -16,9 +16,13 @@ import type {
   ChunkListResponse,
   CollectionItem,
   CollectionListResponse,
+  ConversationItem,
+  ConversationListResponse,
   DocumentItem,
   DocumentListResponse,
   IngestionJobItem,
+  MessageExchangeResponse,
+  MessageListResponse,
   SearchRequest,
   SearchResponse,
   User,
@@ -591,6 +595,67 @@ export async function searchDocuments(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal,
+  });
+}
+
+// --- User consent & Conversations / Chat API (Phase 4) ---
+
+export async function updateUserConsent(enabled: boolean): Promise<User> {
+  return apiJson<User>("/api/v1/users/me", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ llm_cloud_consent: enabled }),
+  });
+}
+
+export async function listConversations(
+  limit = 50,
+  cursor?: string | null,
+): Promise<ConversationListResponse> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor) params.set("cursor", cursor);
+  return apiJson<ConversationListResponse>(`/api/v1/conversations?${params.toString()}`);
+}
+
+export async function createConversation(title?: string): Promise<ConversationItem> {
+  return apiJson<ConversationItem>("/api/v1/conversations", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(title ? { title } : {}),
+  });
+}
+
+export async function deleteConversation(conversationId: string): Promise<void> {
+  const res = await apiFetch(`/api/v1/conversations/${conversationId}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw await parseApiError(res);
+  }
+}
+
+export async function listMessages(
+  conversationId: string,
+  limit = 100,
+  cursor?: string | null,
+): Promise<MessageListResponse> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor) params.set("cursor", cursor);
+  return apiJson<MessageListResponse>(
+    `/api/v1/conversations/${conversationId}/messages?${params.toString()}`,
+  );
+}
+
+export async function postConversationMessage(
+  conversationId: string,
+  content: string,
+  signal?: AbortSignal,
+): Promise<MessageExchangeResponse> {
+  return apiJson<MessageExchangeResponse>(`/api/v1/conversations/${conversationId}/messages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content }),
     signal,
   });
 }
