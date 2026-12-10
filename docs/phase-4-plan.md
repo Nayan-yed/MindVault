@@ -137,7 +137,29 @@ Phase 3.4 showed cosine similarity does not separate in-domain unanswerable ques
 - **4.3 Grounded Answering & Citation Validation (`phase-4/4.3-rag-answer`):**
   - Non-streaming `POST /api/v1/conversations/{id}/messages`: consent gate (`403 llm_consent_required`), existing `execute_search` (`top_k=5`, context cap `2,500` tokens), data-fenced prompt, verdict-line + `[cN]` parser, server-side citation validation storing `document_id` + page, read-time `"Source removed"` / `"Document updated"` handling, and privacy/injection/quota tests (`FakeLLMProvider`).
 - **4.4 Answerability, Refusal & RAG Eval (`phase-4/4.4-rag-eval`):**
-  - Citation-presence refusal invariant + read-only `app.eval.rag_eval` (defaults to `q`-set only; explicit flag for `r`-set; RPM/TPM paced; aggregate-only output labelled by `model_id`; primary metric = false-refusal rate, noting `n = 10` unanswerables is small) → `docs/rag-eval-baseline.md`.
+  - Refusal & verdict invariants (`ANSWERABLE` with no valid citations → `refused`/`malformed`; `UNANSWERABLE` with citations → dropped & logged) + resumable `app.eval.rag_eval`.
+  - **DB write policy:** User lookup, active-title validation, and passage retrieval execute under `SET TRANSACTION READ ONLY`. The **only** permitted DB write is `llm_daily_usage` (via `reserve_daily_llm_call` / `record_daily_llm_tokens` / `release_daily_llm_call`) so per-user daily caps remain truthful; zero rows are written to `conversations` or `messages`.
+  - **Safety & scoping:** Refuses to start (unless `--report-only`) without `--ids`/`--ids-file` or `--max-calls`. Defaults to `q`-set only (`--include-personal-r-set` required for `r`-set). Checks `llm_cloud_consent` before any cloud call (`--dry-run` with `FakeLLMProvider` is exempt).
+  - **Phase 4 evaluation subset (20 IDs, sample/synthetic docs only — no novels or scanned samples):**
+    `q01,q02,q05,q06,q07,q09,q11,q13,q15,q16,q18,q21,q24,q28,q36,q37,q38,q39,q40,q41`
+  - **Resumable run & report commands (results stay outside the repo in `C:\mindvault-samples\eval\`; no real results committed):**
+    ```powershell
+    # Run / resume up to 15 calls per day (skips already-answered IDs on re-run):
+    docker compose run --rm --no-deps -v C:\mindvault-samples\eval:/eval api `
+      python -m app.eval.rag_eval `
+        --questions /eval/questions.all.jsonl `
+        --results /eval/rag_results.gemini-3-flash.jsonl `
+        --ids q01,q02,q05,q06,q07,q09,q11,q13,q15,q16,q18,q21,q24,q28,q36,q37,q38,q39,q40,q41 `
+        --max-calls 15
+
+    # Print aggregate report + miss IDs from existing local results (no DB/LLM calls):
+    docker compose run --rm --no-deps -v C:\mindvault-samples\eval:/eval api `
+      python -m app.eval.rag_eval `
+        --questions /eval/questions.all.jsonl `
+        --results /eval/rag_results.gemini-3-flash.jsonl `
+        --ids q01,q02,q05,q06,q07,q09,q11,q13,q15,q16,q18,q21,q24,q28,q36,q37,q38,q39,q40,q41 `
+        --report-only
+    ```
 - **4.5 SSE Streaming & Multi-Turn Follow-Ups (`phase-4/4.5-streaming-followups`):**
   - `POST /api/v1/conversations/{id}/messages/stream` (`text/event-stream`, `X-Accel-Buffering: no`, verdict-first streaming + end-of-stream citation validation + disconnect cancellation), no-LLM-call follow-up retrieval (previous + current user question), bounded history window (`<= 600` tokens), a periodic/startup cleanup marking stale `status = 'streaming'` messages as `status = 'failed'`, and Next.js `:3000` SSE proxy verification.
 - **4.6 Chat UI with Citation Links (`phase-4/4.6-chat-ui`):** *(No notes in this milestone)*
