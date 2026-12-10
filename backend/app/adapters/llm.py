@@ -454,11 +454,39 @@ def _classify_429_error(body_text: str, retry_after_header: str | None) -> AppEr
     return LLMRateLimitedError(retry_after_seconds=retry_after)
 
 
+DEFAULT_THINKING_TOKEN_RESERVE = 1536
+HARD_MAX_OUTPUT_TOKENS_CEILING = 4096
+
+
+def compute_effective_max_output_tokens(
+    answer_max_tokens: int,
+    *,
+    thinking_level: str | None,
+    thinking_budget: int | None,
+    thinking_token_reserve: int,
+    hard_ceiling: int = HARD_MAX_OUTPUT_TOKENS_CEILING,
+) -> int:
+    """Compute effective Gemini ``maxOutputTokens`` (capped at ``hard_ceiling``).
+
+    Thinking tokens count against Gemini's ``maxOutputTokens``. Whenever thinking is
+    enabled (``thinking_level is not None`` or ``thinking_budget is not None and
+    thinking_budget > 0``), add ``thinking_token_reserve`` to ``answer_max_tokens``
+    so hidden reasoning does not starve the visible answer, while enforcing a hard
+    ceiling against runaway values.
+    """
+    thinking_enabled = thinking_level is not None or (
+        thinking_budget is not None and thinking_budget > 0
+    )
+    raw_cap = answer_max_tokens + (max(0, thinking_token_reserve) if thinking_enabled else 0)
+    return min(max(1, raw_cap), hard_ceiling)
+
+
 def _build_gemini_payload(
     request: LLMRequest,
     *,
     thinking_level: str | None = None,
     thinking_budget: int | None = None,
+    effective_max_output_tokens: int | None = None,
 ) -> dict[str, Any]:
     contents = [
         {
@@ -467,9 +495,14 @@ def _build_gemini_payload(
         }
         for msg in request.messages
     ]
+    max_tokens = (
+        effective_max_output_tokens
+        if effective_max_output_tokens is not None
+        else request.max_output_tokens
+    )
     gen_config: dict[str, Any] = {
         "temperature": request.temperature,
-        "maxOutputTokens": request.max_output_tokens,
+        "maxOutputTokens": max_tokens,
     }
     if request.response_mime_type:
         gen_config["responseMimeType"] = request.response_mime_type
@@ -534,7 +567,7 @@ class GeminiProvider:
         transport: httpx.AsyncBaseTransport | None = None,
         thinking_level: str | None = None,
         thinking_budget: int | None = None,
-        thinking_token_reserve: int = 256,
+        thinking_token_reserve: int = DEFAULT_THINKING_TOKEN_RESERVE,
         max_retries: int = 2,
         retry_base_seconds: float = 0.5,
         sleeper: Callable[[float], Awaitable[None]] | None = None,
@@ -586,13 +619,24 @@ class GeminiProvider:
             models = payload.get("models") or []
             return [m for m in models if isinstance(m, dict)]
 
+    def _effective_max_output_tokens(self, request: LLMRequest) -> int:
+        return compute_effective_max_output_tokens(
+            request.max_output_tokens,
+            thinking_level=self._thinking_level,
+            thinking_budget=self._thinking_budget,
+            thinking_token_reserve=self._thinking_token_reserve,
+        )
+
     async def generate(self, request: LLMRequest) -> LLMResponse:
-        est_tokens = estimate_request_tokens(request, thinking_reserve=self._thinking_token_reserve)
+        effective_max_output_tokens = self._effective_max_output_tokens(request)
+        effective_reserve = max(0, effective_max_output_tokens - request.max_output_tokens)
+        est_tokens = estimate_request_tokens(request, thinking_reserve=effective_reserve)
         url = f"{self._base_url}/models/{self._model_name}:generateContent"
         payload = _build_gemini_payload(
             request,
             thinking_level=self._thinking_level,
             thinking_budget=self._thinking_budget,
+            effective_max_output_tokens=effective_max_output_tokens,
         )
         t0 = time.perf_counter()
         max_attempts = 1 + self._max_retries
@@ -680,6 +724,7 @@ class GeminiProvider:
                     "provider": self.provider_name,
                     "model": self._model_name,
                     "attempts": attempts,
+                    "max_output_tokens": effective_max_output_tokens,
                     "prompt_tokens": p_tok,
                     "completion_tokens": c_tok,
                     "thinking_tokens": th_tok,
@@ -697,6 +742,7 @@ class GeminiProvider:
                 "provider": self.provider_name,
                 "model": self._model_name,
                 "attempts": attempts,
+                "max_output_tokens": effective_max_output_tokens,
                 "prompt_tokens": p_tok,
                 "completion_tokens": c_tok,
                 "thinking_tokens": th_tok,
@@ -718,7 +764,9 @@ class GeminiProvider:
         )
 
     async def stream(self, request: LLMRequest) -> AsyncIterator[LLMStreamEvent]:
-        est_tokens = estimate_request_tokens(request, thinking_reserve=self._thinking_token_reserve)
+        effective_max_output_tokens = self._effective_max_output_tokens(request)
+        effective_reserve = max(0, effective_max_output_tokens - request.max_output_tokens)
+        est_tokens = estimate_request_tokens(request, thinking_reserve=effective_reserve)
         pacer_entry = await self._pacer.acquire(est_tokens) if self._pacer else None
 
         url = f"{self._base_url}/models/{self._model_name}:streamGenerateContent"
@@ -726,6 +774,7 @@ class GeminiProvider:
             request,
             thinking_level=self._thinking_level,
             thinking_budget=self._thinking_budget,
+            effective_max_output_tokens=effective_max_output_tokens,
         )
         t0 = time.perf_counter()
         chunks: list[str] = []
@@ -791,6 +840,7 @@ class GeminiProvider:
                     "provider": self.provider_name,
                     "model": self._model_name,
                     "attempts": 1,
+                    "max_output_tokens": effective_max_output_tokens,
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "thinking_tokens": thinking_tokens,
@@ -808,6 +858,7 @@ class GeminiProvider:
                 "provider": self.provider_name,
                 "model": self._model_name,
                 "attempts": 1,
+                "max_output_tokens": effective_max_output_tokens,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "thinking_tokens": thinking_tokens,

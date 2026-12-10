@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import httpx
 import pytest
+import yaml  # type: ignore[import-untyped]
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.llm import (
+    DEFAULT_THINKING_TOKEN_RESERVE,
+    HARD_MAX_OUTPUT_TOKENS_CEILING,
     FakeLLMProvider,
     GeminiProvider,
     LLMConsentRequiredError,
@@ -24,12 +29,14 @@ from app.adapters.llm import (
     LLMUnavailableError,
     LLMUserDailyLimitError,
     RateLimitPacer,
+    compute_effective_max_output_tokens,
     current_quota_day,
     parse_verdict_response,
     record_daily_llm_tokens,
     require_llm_consent,
     reserve_daily_llm_call,
 )
+from app.core.config import Settings
 from app.models.llm_daily_usage import LlmDailyUsage
 from app.models.user import User
 from tests.conftest import make_settings
@@ -626,3 +633,208 @@ async def test_google_429_quota_failure_sanitised_bodies() -> None:
         await rpm_prov.generate(req)
     assert rpm_exc.value.code == "llm_rate_limited"
     assert rpm_exc.value.retry_after_seconds == 30
+
+
+def test_effective_max_output_tokens_with_and_without_thinking_and_ceiling() -> None:
+    """Thinking reserve is added only when thinking is enabled and capped at hard ceiling."""
+    assert DEFAULT_THINKING_TOKEN_RESERVE == 1536
+    assert (
+        compute_effective_max_output_tokens(
+            600,
+            thinking_level=None,
+            thinking_budget=None,
+            thinking_token_reserve=DEFAULT_THINKING_TOKEN_RESERVE,
+        )
+        == 600
+    )
+    assert (
+        compute_effective_max_output_tokens(
+            600,
+            thinking_level=None,
+            thinking_budget=0,
+            thinking_token_reserve=DEFAULT_THINKING_TOKEN_RESERVE,
+        )
+        == 600
+    )
+    assert (
+        compute_effective_max_output_tokens(
+            600,
+            thinking_level="LOW",
+            thinking_budget=None,
+            thinking_token_reserve=DEFAULT_THINKING_TOKEN_RESERVE,
+        )
+        == 600 + 1536
+    )
+    assert (
+        compute_effective_max_output_tokens(
+            600,
+            thinking_level=None,
+            thinking_budget=512,
+            thinking_token_reserve=1500,
+        )
+        == 2100
+    )
+    # Runaway reserve is clamped to HARD_MAX_OUTPUT_TOKENS_CEILING.
+    assert (
+        compute_effective_max_output_tokens(
+            600,
+            thinking_level="HIGH",
+            thinking_budget=None,
+            thinking_token_reserve=10_000,
+        )
+        == HARD_MAX_OUTPUT_TOKENS_CEILING
+    )
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_sends_effective_max_output_tokens_and_logs_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Mocked HTTP: verify maxOutputTokens with/without thinking, logging, and truncation."""
+    captured_payloads: list[dict[str, object]] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": "VERDICT: ANSWERABLE\nOk [c1]."}]},
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 12,
+                    "thoughtsTokenCount": 200,
+                    "totalTokenCount": 312,
+                },
+            },
+        )
+
+    req = LLMRequest(
+        messages=(LLMMessage(role="user", content="Question"),),
+        max_output_tokens=600,
+    )
+
+    # 1. With thinking enabled (thinking_level=LOW) -> maxOutputTokens = 600 + 1536 = 2136.
+    prov_thinking = GeminiProvider(
+        api_key="test-key",
+        model_name="gemini-3-flash-preview",
+        thinking_level="LOW",
+        thinking_token_reserve=1536,
+        transport=httpx.MockTransport(_ok_handler),
+    )
+    with caplog.at_level(logging.INFO, logger="app.adapters.llm"):
+        await prov_thinking.generate(req)
+
+    gen_cfg_thinking = captured_payloads[0]["generationConfig"]
+    assert isinstance(gen_cfg_thinking, dict)
+    assert gen_cfg_thinking["maxOutputTokens"] == 2136
+    assert gen_cfg_thinking["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    completed_records = [r for r in caplog.records if r.getMessage() == "LLM call completed"]
+    assert completed_records[-1].__dict__["max_output_tokens"] == 2136
+
+    # 2. Without thinking -> maxOutputTokens stays 600 and no thinkingConfig sent.
+    prov_plain = GeminiProvider(
+        api_key="test-key",
+        model_name="gemma-4-31b-it",
+        thinking_level=None,
+        thinking_budget=None,
+        thinking_token_reserve=1536,
+        transport=httpx.MockTransport(_ok_handler),
+    )
+    with caplog.at_level(logging.INFO, logger="app.adapters.llm"):
+        await prov_plain.generate(req)
+
+    gen_cfg_plain = captured_payloads[1]["generationConfig"]
+    assert isinstance(gen_cfg_plain, dict)
+    assert gen_cfg_plain["maxOutputTokens"] == 600
+    assert "thinkingConfig" not in gen_cfg_plain
+    completed_records = [r for r in caplog.records if r.getMessage() == "LLM call completed"]
+    assert completed_records[-1].__dict__["max_output_tokens"] == 600
+
+    # 3. Truncation detection still raises LLMOutputTruncatedError and logs max_output_tokens.
+    def _trunc_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "MAX_TOKENS",
+                        "content": {"parts": [{"text": "VERDICT: ANSWERABLE\nCut off"}]},
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 36,
+                    "thoughtsTokenCount": 2100,
+                    "totalTokenCount": 2236,
+                },
+            },
+        )
+
+    prov_trunc = GeminiProvider(
+        api_key="test-key",
+        model_name="gemini-3-flash-preview",
+        thinking_level="LOW",
+        thinking_token_reserve=1536,
+        transport=httpx.MockTransport(_trunc_handler),
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="app.adapters.llm"),
+        pytest.raises(LLMOutputTruncatedError),
+    ):
+        await prov_trunc.generate(req)
+    trunc_records = [r for r in caplog.records if r.getMessage() == "LLM output truncated"]
+    assert trunc_records[-1].__dict__["max_output_tokens"] == 2136
+
+
+def test_all_llm_settings_passed_in_compose_and_documented_in_env_example() -> None:
+    """Every MINDVAULT_LLM_* field in Settings must exist in docker-compose.yml & .env.example."""
+    repo_root = Path(__file__).resolve().parents[2]
+    compose_path = repo_root / "docker-compose.yml"
+    env_example_path = repo_root / ".env.example"
+
+    expected_env_vars = {
+        f"MINDVAULT_{field_name.upper()}"
+        for field_name in Settings.model_fields
+        if field_name.startswith("llm_")
+    }
+    assert expected_env_vars, "Expected at least one llm_* field in Settings"
+
+    compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    api_env = compose["services"]["api"]["environment"]
+    api_env_keys = set(api_env.keys()) if isinstance(api_env, dict) else set()
+
+    missing_in_compose = sorted(expected_env_vars - api_env_keys)
+    assert not missing_in_compose, (
+        f"MINDVAULT_LLM_* fields missing from docker-compose.yml api.environment: "
+        f"{missing_in_compose}"
+    )
+
+    # Confirm non-api services never receive GEMINI_API_KEY or MINDVAULT_LLM_* vars.
+    for svc_name in ("worker", "beat", "web"):
+        svc_env = compose["services"][svc_name].get("environment") or {}
+        svc_keys = set(svc_env.keys()) if isinstance(svc_env, dict) else set()
+        leaked = sorted((svc_keys & expected_env_vars) | (svc_keys & {"GEMINI_API_KEY"}))
+        assert not leaked, f"LLM env vars leaked into {svc_name}: {leaked}"
+
+    env_example_text = env_example_path.read_text(encoding="utf-8")
+    documented_vars = set(re.findall(r"\b(MINDVAULT_LLM_[A-Z0-9_]+)\b", env_example_text))
+    missing_in_example = sorted(expected_env_vars - documented_vars)
+    assert not missing_in_example, (
+        f"MINDVAULT_LLM_* fields missing from .env.example: {missing_in_example}"
+    )
+
+    # Empty strings (as passed by Compose `${VAR:-}`) must normalize to None on optional fields.
+    s = make_settings(
+        llm_fallback_model="",
+        llm_thinking_level="",
+        llm_thinking_budget="",
+    )
+    assert s.llm_fallback_model is None
+    assert s.llm_thinking_level is None
+    assert s.llm_thinking_budget is None
+    assert s.llm_thinking_token_reserve == 1536

@@ -103,8 +103,9 @@ class Settings(BaseSettings):
     # (e.g., Gemma) receive no thinkingConfig field.
     llm_thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] | None = None
     llm_thinking_budget: int | None = Field(default=None, ge=0)
-    # Extra output token reserve for TPM pacing to cover hidden thinking tokens.
-    llm_thinking_token_reserve: int = Field(default=256, ge=0)
+    # Extra output token reserve added to maxOutputTokens whenever thinking is enabled
+    # (capped by HARD_MAX_OUTPUT_TOKENS_CEILING) and included in TPM pacing.
+    llm_thinking_token_reserve: int = Field(default=1536, ge=0)
     # Bounded retries for transient 503/timeouts on non-streaming calls only (never 429).
     llm_max_retries: int = Field(default=2, ge=0, le=5)
     # Per-user daily call cap in PostgreSQL (aligned to Pacific midnight).
@@ -152,6 +153,18 @@ class Settings(BaseSettings):
     max_upload_bytes: int = Field(default=25 * 1024 * 1024, ge=1)
     # Headroom for multipart boundaries/headers in the ASGI body-size limiter.
     multipart_overhead_bytes: int = Field(default=1 * 1024 * 1024, ge=1024)
+
+    @field_validator(
+        "llm_fallback_model",
+        "llm_thinking_level",
+        "llm_thinking_budget",
+        mode="before",
+    )
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("jwt_secret")
     @classmethod

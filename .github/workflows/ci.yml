@@ -150,7 +150,7 @@ jobs:
 
   e2e:
     name: E2E (Docker Compose + Playwright)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [backend, frontend]
     timeout-minutes: 20
 
