@@ -417,8 +417,93 @@ async def test_rag_only_fabricated_citation_triggers_refusal(
         assert resp.status_code == 201
         asst = resp.json()["assistant_message"]
         assert asst["status"] == "refused"
+        assert asst["verdict"] == "malformed"
+        assert asst["citations"] == []
+        assert "Quantum entanglement" not in asst["content"]
+
+
+@pytest.mark.asyncio
+async def test_rag_answerable_without_citations_treated_as_malformed(
+    tmp_path: Path, db_session: AsyncSession
+) -> None:
+    app = create_app(make_settings(upload_dir=tmp_path / "uploads"))
+    async for client in _client_for(app):
+        user_id = await _register(client, "uncited-answerable@example.com")
+        await _seed_indexed_document(
+            db_session,
+            user_id=user_id,
+            title="Uncited Source",
+            sha_char="9",
+            chunks_spec=[("Postgres stores WAL segments in pg_wal.", 1, 1)],
+        )
+        conv_id = await _create_conversation(client)
+        app.state.llm_provider = _RecordingFakeProvider(
+            fixed_response="VERDICT: ANSWERABLE\nPostgres stores WAL segments in pg_wal."
+        )
+
+        resp = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"content": "Where does Postgres store WAL segments?"},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert resp.status_code == 201
+        asst = resp.json()["assistant_message"]
+        assert asst["status"] == "refused"
+        assert asst["verdict"] == "malformed"
+        assert asst["citations"] == []
+        assert "pg_wal" not in asst["content"]
+
+
+@pytest.mark.asyncio
+async def test_rag_unanswerable_with_citations_dropped_and_logged(
+    tmp_path: Path,
+    db_session: AsyncSession,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = create_app(make_settings(upload_dir=tmp_path / "uploads"))
+    async for client in _client_for(app):
+        user_id = await _register(client, "unans-cits@example.com")
+        await _seed_indexed_document(
+            db_session,
+            user_id=user_id,
+            title="Unrelated Source",
+            sha_char="0",
+            chunks_spec=[("Redis uses RESP protocol.", 2, 2)],
+        )
+        conv_id = await _create_conversation(client)
+        app.state.llm_provider = _RecordingFakeProvider(
+            fixed_response=(
+                "VERDICT: UNANSWERABLE\n"
+                "The passages mention Redis [c1] but do not answer this question [c99]."
+            )
+        )
+
+        rag_logger = logging.getLogger("app.services.rag_service")
+        rag_logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.WARNING, logger="app.services.rag_service"):
+                resp = await client.post(
+                    f"/api/v1/conversations/{conv_id}/messages",
+                    json={"content": "What is the population of Mars?"},
+                    headers={"Origin": TEST_ORIGIN},
+                )
+        finally:
+            rag_logger.removeHandler(caplog.handler)
+        assert resp.status_code == 201
+        asst = resp.json()["assistant_message"]
+        assert asst["status"] == "refused"
         assert asst["verdict"] == "unanswerable"
         assert asst["citations"] == []
+        assert "[c1]" not in asst["content"]
+        assert "[c99]" not in asst["content"]
+
+        warn_records = [
+            r
+            for r in caplog.records
+            if r.getMessage() == "UNANSWERABLE verdict included citations; dropped"
+        ]
+        assert len(warn_records) == 1
+        assert warn_records[0].__dict__["dropped_citation_count"] == 2
 
 
 @pytest.mark.asyncio
