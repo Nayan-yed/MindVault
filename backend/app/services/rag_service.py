@@ -53,6 +53,12 @@ from app.models.user import User
 from app.schemas.conversation import CitationSourceStatus, MessageCitation, MessageResponse
 from app.schemas.search import SearchFilters, SearchRequest
 from app.services.conversation_service import derive_conversation_title, get_conversation
+from app.services.neighbour_context import (
+    ChunkKey,
+    ChunkSlice,
+    expand_hits_within_budget,
+    fetch_neighbour_chunks,
+)
 from app.services.search_service import execute_search
 
 logger = logging.getLogger(__name__)
@@ -345,8 +351,16 @@ async def retrieve_passages(
     user_id: uuid.UUID,
     query: str,
     filters: SearchFilters | None = None,
+    top_k: int | None = None,
+    include_neighbours: bool | None = None,
+    max_context_tokens: int = RAG_MAX_CONTEXT_TOKENS,
 ) -> list[RetrievedPassage]:
-    """TX 2 (short read-only): run execute_search(vector, top_k=5) and cap context at 2,500 tok."""
+    """TX 2 (short read-only): run execute_search(vector) and cap context at 2,500 tokens."""
+    effective_top_k = top_k if top_k is not None else settings.rag_top_k
+    use_neighbours = (
+        include_neighbours if include_neighbours is not None else settings.rag_neighbour_chunks
+    )
+
     async with session_factory() as session:
         await session.execute(text("SET TRANSACTION READ ONLY"))
         search_resp = await execute_search(
@@ -358,7 +372,7 @@ async def retrieve_passages(
             payload=SearchRequest(
                 query=query,
                 mode="vector",
-                top_k=RAG_TOP_K,
+                top_k=effective_top_k,
                 filters=filters,
             ),
         )
@@ -370,9 +384,15 @@ async def retrieve_passages(
             await session.execute(
                 select(
                     Chunk.id,
+                    Chunk.document_id,
+                    Chunk.version,
+                    Chunk.chunk_index,
                     Chunk.content,
                     Chunk.token_count,
-                    Document.active_version,
+                    Chunk.char_start,
+                    Chunk.char_end,
+                    Chunk.page_start,
+                    Chunk.page_end,
                 )
                 .join(
                     Document,
@@ -387,33 +407,73 @@ async def retrieve_passages(
                 )
             )
         ).all()
-        by_chunk_id = {
-            cid: (content, int(tok_count), active_ver)
-            for cid, content, tok_count, active_ver in chunk_rows
+        by_chunk_id: dict[uuid.UUID, ChunkSlice] = {
+            cid: ChunkSlice(
+                id=cid,
+                document_id=doc_id,
+                version=int(ver),
+                chunk_index=int(cidx),
+                content=body,
+                token_count=int(tok),
+                char_start=int(cstart),
+                char_end=int(cend),
+                page_start=pstart,
+                page_end=pend,
+            )
+            for (
+                cid,
+                doc_id,
+                ver,
+                cidx,
+                body,
+                tok,
+                cstart,
+                cend,
+                pstart,
+                pend,
+            ) in chunk_rows
         }
 
+        ordered_hits: list[ChunkSlice] = []
+        title_by_chunk_id: dict[uuid.UUID, str] = {}
+        for item in search_resp.items:
+            sl = by_chunk_id.get(item.chunk_id)
+            if sl is None:
+                continue
+            ordered_hits.append(sl)
+            title_by_chunk_id[sl.id] = item.document_title
+
+        neighbour_map: dict[ChunkKey, ChunkSlice] = {}
+        if use_neighbours and ordered_hits:
+            hit_keys: list[ChunkKey] = [
+                (h.document_id, h.version, h.chunk_index) for h in ordered_hits
+            ]
+            neighbour_map = await fetch_neighbour_chunks(
+                session,
+                user_id=user_id,
+                hit_keys=hit_keys,
+            )
+
+    expanded = expand_hits_within_budget(
+        ordered_hits,
+        neighbour_map,
+        max_context_tokens=max_context_tokens,
+        include_neighbours=use_neighbours,
+    )
+
     passages: list[RetrievedPassage] = []
-    used_tokens = 0
-    for item in search_resp.items:
-        info = by_chunk_id.get(item.chunk_id)
-        if info is None:
-            continue
-        full_content, tok_count, active_ver = info
-        if passages and (used_tokens + tok_count > RAG_MAX_CONTEXT_TOKENS):
-            break
-        used_tokens += tok_count
-        marker = f"c{len(passages) + 1}"
+    for idx, span in enumerate(expanded, start=1):
         passages.append(
             RetrievedPassage(
-                marker=marker,
-                chunk_id=item.chunk_id,
-                document_id=item.document_id,
-                document_title=item.document_title,
-                document_version=active_ver,
-                page_start=item.page_start,
-                page_end=item.page_end,
-                token_count=tok_count,
-                content=full_content,
+                marker=f"c{idx}",
+                chunk_id=span.hit.id,
+                document_id=span.hit.document_id,
+                document_title=title_by_chunk_id[span.hit.id],
+                document_version=span.hit.version,
+                page_start=span.page_start,
+                page_end=span.page_end,
+                token_count=span.token_count,
+                content=span.merged_content,
             )
         )
     return passages

@@ -112,6 +112,11 @@ class Settings(BaseSettings):
     llm_user_daily_limit: int = Field(default=20, ge=1)
     llm_quota_timezone: str = "America/Los_Angeles"
 
+    # --- RAG retrieval context options (Phase 5) ---
+    rag_top_k: int = Field(default=5, ge=1, le=20)
+    # Attach chunk_index +/-1 neighbours within the 2,500-token context cap (off by default).
+    rag_neighbour_chunks: bool = False
+
     # --- Storage cleanup (soft-deleted purge & orphan sweep) ---
     soft_delete_grace_seconds: int = Field(default=86_400, ge=0)
     orphan_file_min_age_seconds: int = Field(default=3_600, ge=0)
