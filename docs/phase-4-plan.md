@@ -127,7 +127,20 @@ Phase 3.4 showed cosine similarity does not separate in-domain unanswerable ques
 
 ---
 
-## 5. Proposed Milestones, Tests & Exit Checks
+## 5. Milestones, Status & Exit Checks
+
+| Milestone | Scope | Status | Notes |
+|---|---|---|---|
+| **4.1** | `LLMProvider`, `GeminiProvider`, `FakeLLMProvider`, RPM/TPM pacer, daily usage table, spike | **Done** | Merged (PR #14). |
+| **4.2** | `conversations` & `messages` schema (migration `0007`), `seq` ordering, CRUD API | **Done** | Merged (PR #15). |
+| **4.3 / 4.3b / 4.3c** | Non-streaming grounded answering, consent endpoint, smoke script, thinking output cap & full `MINDVAULT_LLM_*` Compose pass-through | **Done** | Merged (PR #16, #17, #18). |
+| **4.4** | Refusal hardening + resumable, consent-gated, quota-aware `app.eval.rag_eval` | **Done** | Merged (PR #19). |
+| **4.5** | SSE token streaming & multi-turn follow-up history | **Deferred (not built)** | Deferred to keep Phase 4 focused and avoid premature SSE proxy/history complexity. |
+| **4.6** | Non-streaming `/chat` UI with consent dialog, citations, error mapping, unit tests, and Playwright E2E | **Done** | Merged (PR #20). |
+| **4.7** | Notes as Documents (`source_type='note'`, Notes API/UI) | **Deferred (not built)** | Deferred to keep Phase 4 closeout clean and self-contained. |
+| **4.8** | Phase 4 closeout (README rewrite, `docs/phase-4-results.md` template, hygiene audit, isolated fresh-clone verification) | **Done** | Current milestone (`phase-4/4.8-closeout`). |
+
+### Milestone Details
 
 - **4.1 LLM Provider & Free-Tier Spike (`phase-4/4.1-llm-provider`):**
   - `LLMProvider`, `GeminiProvider`, `FakeLLMProvider` (with production guard), RPM/TPM client-side pacer, PostgreSQL `llm_daily_usage` table (Alembic migration `0006`, Pacific midnight `America/Los_Angeles` reset window, no text), consent gate helper (`403 llm_consent_required`), quota error mapping (`llm_rate_limited`, `llm_daily_quota_exhausted`), privacy-safe token/latency logging. Pass `MINDVAULT_GEMINI_API_KEY` only to `api` in `docker-compose.yml` and keep only a blank placeholder in `.env.example`.
@@ -182,6 +195,19 @@ Phase 3.4 showed cosine similarity does not separate in-domain unanswerable ques
 5. **Small unanswerable set (`n = 10`):** Wide uncertainty on unanswerable refusal rate; false-refusal rate on answerable questions is the primary metric.
 6. **SSE proxy buffering:** Next.js `rewrites()` may buffer SSE; verified explicitly in 4.5.
 7. **External data egress:** Mitigated by per-user opt-in/revocable consent gate (`403 llm_consent_required`) and `q`-set-only eval default.
+
+### Limitations & Known Gaps (Phase 4 Closeout)
+1. **Single-turn follow-up retrieval:** Retrieval embeds only the current question; pronoun-only follow-ups may retrieve poorly until Milestone 4.5 adds multi-turn context.
+2. **Free-tier quotas & preview model:** `gemini-3-flash-preview` is a preview model with ~20 requests/day on the free tier (`MINDVAULT_LLM_USER_DAILY_LIMIT=15` recommended).
+3. **Small evaluation `n`:** The 20-ID Phase 4 subset (with small unanswerable `n`) produces wide Wilson 95% CIs; results are directional.
+4. **Deferred features:** SSE streaming (4.5) and Notes as Documents (4.7) are deferred and not built.
+5. **Chunk-boundary misses (Phase 3):** Some retrieval misses occur when an answer spans adjacent chunks.
+6. **Similarity scores cannot flag unanswerables:** Phase 3 evaluation showed cosine similarity AUROC ~0.63–0.67 on unanswerables; refusal relies on model `VERDICT:` + citation-presence invariants.
+
+### Roadmap (Not Built Yet)
+- **Milestone 4.5 (Deferred):** SSE streaming, multi-turn follow-up retrieval, stale `streaming` cleanup.
+- **Milestone 4.7 (Deferred):** Notes as Documents (`source_type='note'`, Notes CRUD + UI).
+- **Phases 5–8 (Not Built):** Neo4j knowledge graph, LangGraph agent, Python MCP server, production deployment packaging.
 
 ### What We Will NOT Change in Phase 4
 - **Retrieval & ranking:** `POST /api/v1/search`, `PgVectorStore`, HNSW parameters, and vector-only retrieval stay unchanged (no hybrid RRF, no reranker).

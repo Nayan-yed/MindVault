@@ -1,202 +1,161 @@
 # MindVault AI
 
-An AI "second brain": upload documents and notes, search them, ask questions with cited answers, explore a knowledge graph, and use an AI agent with MCP tools.
+MindVault AI is a self-hosted, privacy-first document library, semantic search engine, and grounded question-answering assistant. Upload documents, search them locally with offline ONNX embeddings or PostgreSQL full-text search, and ask questions with verifiable page-level citations and explicit refusal when your library does not contain the answer.
 
 Licensed under the [Apache License 2.0](./LICENSE).
+
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
   Browser["Browser (Next.js Client)"]
-  Web["Next.js Web (:3000)<br/>Static shells + /api/* proxy (30mb)"]
-  API["FastAPI API (:8000)<br/>RequestId -> OriginCheck -> BodyLimit<br/>Routes -> Services -> Models / FileStorage"]
-  PG[("PostgreSQL 17 + pgvector<br/>(Source of Truth)")]
+  Web["web (:3000)<br/>Next.js 16 static shells + /api/* proxy"]
+  API["api (:8000)<br/>FastAPI (async) + local query embedder<br/>Auth / Search / Conversations / RAG"]
+  Worker["worker (Celery, concurrency=1)<br/>Extraction -> Chunking -> ONNX Embed"]
+  Beat["beat (Celery Beat)<br/>Lease reaper + soft-delete cleanup"]
+  Valkey[("valkey (:6379)<br/>Queue broker")]
+  PG[("postgres (pgvector:pg17)<br/>Single source of truth<br/>Users, Docs, Chunks, HNSW, Chats")]
   Vol[("uploads volume<br/>(/data/uploads)")]
+  Gemini["Google Gemini API<br/>(Optional cloud LLM; opt-in per user)"]
 
   Browser -- "Same-origin HTTP + HttpOnly cookies" --> Web
   Web -- "Internal rewrite http://api:8000/api/*" --> API
   API -- "SQLAlchemy 2 (async) + psycopg 3" --> PG
-  API -- "FileStorage interface" --> Vol
+  API -- "LocalFileStorage" --> Vol
+  API -- "Enqueue ingestion jobs" --> Valkey
+  API -. "Opt-in RAG calls ONLY (GEMINI_API_KEY)" .-> Gemini
+  Valkey --> Worker
+  Beat --> Valkey
+  Worker --> PG
+  Worker --> Vol
 ```
 
-- **Modular monolith** with separate `backend/` and `frontend/` folders
-- **Backend:** Python 3.12 (`uv`), FastAPI, Pydantic, SQLAlchemy 2 (async) + psycopg 3, Alembic
-- **Frontend:** Next.js 16 (App Router, TypeScript, Tailwind CSS) proxying `/api/*` to FastAPI so auth cookies stay first-party
-- **Database:** PostgreSQL 17 + `pgvector` (`pgvector/pgvector:pg17`) as the single source of truth and only vector store
-- **Later phases:** Redis + Celery, Sentence Transformers (`BAAI/bge-small-en-v1.5`), Neo4j (rebuildable copy), LangGraph, Python MCP SDK
+---
 
-## Quick Start (Fresh Clone with Docker Compose)
+## Features Built Today (Phases 1–4)
+
+- **Authentication & multi-user isolation:** Email/password registration and login (`Argon2id`), short-lived JWT access tokens + rotating refresh tokens in `HttpOnly` SameSite cookies, CSRF `Origin` checks, per-IP/email rate limiting, and owner-scoped composite foreign keys in PostgreSQL (`404` on cross-user access).
+- **Documents & collections:** Upload, download, rename, soft-delete, and organize documents into collections (PDF, DOCX, TXT, MD, HTML, up to 25 MB).
+- **Async ingestion & versioning:** Celery + Valkey background worker with lease heartbeats, resumable embedding continuations, versioned chunks (`420` target tokens / `64` overlap / `512` hard cap using the real `bge-small-en-v1.5` tokenizer), atomic active-version swap on reprocess, and a chunk-viewer drawer.
+- **Offline local embeddings & hybrid-ready search:** `BAAI/bge-small-en-v1.5` ONNX weights baked into the backend image (runs fully offline). `/search` supports **Semantic** search (pgvector HNSW cosine with `hnsw.iterative_scan=relaxed_order`) and **Keyword** search (`websearch_to_tsquery` + GIN index), with collection, document, and page-range filters.
+- **Grounded Chat UI (`/chat`, non-streaming):**
+  - Conversation list (create, select, delete, auto-titled from the first question).
+  - Explicit per-user **Cloud AI consent dialog** (`PATCH /api/v1/users/me`) before sending document excerpts to Google's free-tier Gemini API, plus a one-click revoke toggle.
+  - Inline clickable `[cN]` citation chips and a **Sources** list linking to the document viewer at that page (`document removed` shown as plain text if deleted).
+  - Calm refusal styling when passages cannot answer the question; plain-text rendering only (never `dangerouslySetInnerHTML`).
+  - Per-user daily call cap in PostgreSQL (Pacific midnight window), client-side RPM/TPM pacing, and plain-language error handling with bounded retry.
+- **Reproducible evaluation harnesses:** Read-only search evaluation (`app.eval.search_eval`) and resumable, consent-gated, quota-aware RAG evaluation (`app.eval.rag_eval` with `--dry-run` via `FakeLLMProvider`).
+
+---
+
+## Tech Choices & Why
+
+| Layer | Choice | Why |
+|---|---|---|
+| **Database & Vectors** | PostgreSQL 17 + `pgvector` | Single source of truth for relational data, full-text (`tsvector` + GIN), and 384-d HNSW vectors — no separate vector DB to sync. |
+| **Embeddings** | `BAAI/bge-small-en-v1.5` (ONNX Runtime) | Fast CPU inference (~2.3 chunks/s at ~671 MiB RSS), baked into the Docker image so ingestion and search work 100% offline. |
+| **Backend** | Python 3.12 (`uv`), FastAPI, SQLAlchemy 2 (async), psycopg 3, Alembic | Strict typing (`mypy`), lockfile reproducibility (`uv sync --frozen`), and clean async I/O without holding DB transactions across LLM calls. |
+| **Background jobs** | Celery + Valkey | Reliable async ingestion with heartbeats, continuations, and periodic lease reaping / soft-delete purge. |
+| **Frontend** | Next.js 16 (App Router, TypeScript, Tailwind CSS) | First-party `/api/*` proxy keeps `HttpOnly` auth cookies same-origin with zero token storage in `localStorage`. |
+| **LLM Provider** | `LLMProvider` interface (`GeminiProvider` + `FakeLLMProvider`) | Model ID chosen per environment (never hardcoded); CI and Playwright E2E run deterministically on `FakeLLMProvider` with zero cloud calls. |
+
+---
+
+## Quick Start (Fresh Clone)
 
 ### Prerequisites
-- Docker Desktop (with Compose v2)
+- Docker Desktop (with Docker Compose v2)
 - Optional for local host tooling: Python 3.12 + `uv`, Node.js 24+ + `npm`
 
-### 1. Clone and configure `.env`
+### 1. Clone and create `.env`
 
-```bash
+```powershell
 git clone https://github.com/Nayan-yed/MindVault.git
 cd MindVault
-cp .env.example .env
+Copy-Item .env.example .env
 ```
 
-`.env.example` intentionally leaves `MINDVAULT_JWT_SECRET` **blank** so an unchanged copy cannot start the API with a known secret. Generate a 32+ character random secret and set it in `.env` (and update `POSTGRES_PASSWORD` if desired):
+Generate strong random values for `POSTGRES_PASSWORD` and `MINDVAULT_JWT_SECRET` (at least 32 characters) and set them in `.env` (update `MINDVAULT_DATABASE_URL` to match `POSTGRES_PASSWORD`).
 
-- **PowerShell:**
-  ```powershell
-  python -c "import secrets; print('MINDVAULT_JWT_SECRET=' + secrets.token_urlsafe(48))"
-  ```
-- **Bash / zsh:**
-  ```bash
-  python3 -c "import secrets; print('MINDVAULT_JWT_SECRET=' + secrets.token_urlsafe(48))"
-  ```
+### 2. Configure Gemini API key (optional — required only for live `/chat`)
 
-> **Host Port Note (`POSTGRES_PORT=5433`):** `.env.example` publishes PostgreSQL on `127.0.0.1:5433` instead of `5432`, because port `5432` is frequently occupied by a local PostgreSQL service or reserved by Windows/Hyper-V. Inside Docker Compose, `api` and `migrate` still talk to `postgres:5432`.
+Add your Google AI Studio key and preferred model settings to `.env`:
 
-### 2. Build and start the stack
+```env
+MINDVAULT_LLM_PROVIDER=gemini
+MINDVAULT_LLM_MODEL=gemini-3-flash-preview
+MINDVAULT_LLM_THINKING_LEVEL=LOW
+MINDVAULT_LLM_THINKING_TOKEN_RESERVE=1536
+MINDVAULT_LLM_USER_DAILY_LIMIT=15
+GEMINI_API_KEY=<your-google-ai-studio-key>
+```
 
-```bash
+> **Security note:** `.env` is git-ignored and must **never** be committed. `docker-compose.yml` passes `GEMINI_API_KEY` and `MINDVAULT_LLM_*` **only** to the `api` container (never `web`, `worker`, or `beat`).
+
+### 3. Build and start the stack
+
+```powershell
 docker compose up --build -d
 ```
 
-Startup order is enforced automatically: `postgres` (healthy) → `migrate` (`alembic upgrade head`, exits `0`) → `api` (healthy) → `web` (healthy).
+Start order is enforced automatically: `postgres` (healthy) → `migrate` (Alembic `upgrade head`, exits 0) → `api`, `worker`, `beat`, and `web`.
 
-### 3. Verify and open the app
+Open **http://localhost:3000** in your browser.
 
-```bash
-docker compose ps -a
-curl http://127.0.0.1:8000/api/v1/health/live
-curl http://127.0.0.1:8000/api/v1/health/ready
-curl http://127.0.0.1:3000/api/v1/health/live
-curl http://127.0.0.1:3000/api/v1/health/ready
-```
+---
 
-- **Web UI:** [http://127.0.0.1:3000](http://127.0.0.1:3000)
-- **Interactive API Docs (OpenAPI / Swagger):** [http://127.0.0.1:8000/api/docs](http://127.0.0.1:8000/api/docs)
+## Demo Walkthrough (Synthetic Sample Documents)
 
-## Running Tests Locally
+1. **Register & upload:** Open `http://localhost:3000/register`, create an account, and upload a document on `/documents`. Watch the status progress from `Queued` → `Processing` → `Ready · v1`.
+2. **Search (`/search`):** Run a **Semantic** query (default) or **Keyword** query (`websearch_to_tsquery` exact-word semantics), filter by collection or document, and click a result to inspect its chunks in `/documents`.
+3. **Consent & ask (`/chat`):** Navigate to **Chat** in the top bar and submit your first question.
+   - Because `llm_cloud_consent` starts disabled, MindVault displays an explicit consent dialog explaining that retrieved document excerpts are sent to Google's free-tier Gemini API (where prompts may be used by Google to improve products and reviewed by humans).
+   - Click **Enable** (persisted via `PATCH /api/v1/users/me`; revocable anytime via the **Cloud AI: On / Off** button).
+4. **Citations & refusal:** Grounded answers include clickable `[cN]` chips and a **Sources** list linking to the cited document and page; deleted sources appear as plain-text `document removed`. Questions not covered by your documents render in a calm refusal card with no citations.
 
-### Backend (`backend/`)
+### Screenshots (Synthetic Data Only)
 
-Ensure PostgreSQL is running (`docker compose up -d postgres`). Point `MINDVAULT_DATABASE_URL` at port `5433` with the password from your `.env`. `pytest` automatically targets a separate `*_test` database (`mindvault_test`, or `MINDVAULT_TEST_DATABASE_URL`) and refuses destructive operations unless the database name ends in `_test`:
+| Grounded Answer & Citations | Unanswerable Refusal |
+|---|---|
+| ![Grounded chat answer with citations](docs/screenshots/chat-answer.png) | ![Refusal card with no citations](docs/screenshots/chat-refusal.png) |
 
-- **PowerShell:**
-  ```powershell
-  cd backend
-  $env:MINDVAULT_DATABASE_URL = "postgresql+psycopg://mindvault:<your-postgres-password>@127.0.0.1:5433/mindvault"
-  uv sync --frozen
-  uv run ruff format --check .
-  uv run ruff check .
-  uv run mypy
-  uv run alembic check
-  uv run pytest -v
-  ```
-- **Bash / zsh:**
-  ```bash
-  cd backend
-  export MINDVAULT_DATABASE_URL="postgresql+psycopg://mindvault:<your-postgres-password>@127.0.0.1:5433/mindvault"
-  uv sync --frozen
-  uv run ruff format --check .
-  uv run ruff check .
-  uv run mypy
-  uv run alembic check
-  uv run pytest -v
-  ```
+| Transient Error & Retry | Phone Layout (`390px`) |
+|---|---|
+| ![Transient error banner with Retry](docs/screenshots/chat-error.png) | ![Responsive phone layout](docs/screenshots/chat-phone.png) |
 
-### Frontend (`frontend/`)
+---
 
-```bash
-cd frontend
-npm ci
-npm run lint
-npm run typecheck
-npm run build
-```
+## Evaluation & Smoke Scripts
 
-### Browser E2E Tests (Playwright)
+- **Search baseline (Phase 3):** See [docs/search-eval-baseline.md](docs/search-eval-baseline.md) for aggregate metrics on `app.eval.search_eval`.
+- **RAG baseline (Phase 4):** Phase 4 evaluation results are **partial/pending** — the results table in [docs/phase-4-results.md](docs/phase-4-results.md) is filled from the author's local run against external question files (never committed). No placeholder or estimated numbers are included.
+- **Interactive smoke scripts:** [backend/scripts/search_smoke.ps1](backend/scripts/search_smoke.ps1) and [backend/scripts/rag_smoke.ps1](backend/scripts/rag_smoke.ps1) prompt for credentials interactively (`SecureString`) without storing secrets.
 
-Run Playwright against a **separate** Compose project so your development volumes stay untouched:
+---
 
-```bash
-docker compose stop
-docker compose -p mindvault-e2e up --build -d
-cd frontend && npm run test:e2e
-cd .. && docker compose -p mindvault-e2e down -v
-docker compose start
-```
+## Limitations
 
-## Security, Storage & Known Phase 1 Limitations
+1. **Single-turn follow-up retrieval:** Retrieval currently embeds only the current question; pronoun-only follow-ups (e.g., *"How does it handle failures?"*) may retrieve poorly until multi-turn context is added in Milestone 4.5.
+2. **Free-tier quotas & preview model:** `gemini-3-flash-preview` is a preview model subject to change, and Google's free tier is capped at ~20 requests/day (configure `MINDVAULT_LLM_USER_DAILY_LIMIT=15` to stay within budget).
+3. **Small evaluation `n`:** The Phase 4 evaluation subset (20 questions, including small unanswerable `n`) produces wide Wilson 95% confidence intervals; treat metrics as directional rather than definitive.
+4. **Deferred Phase 4 features:** SSE streaming (4.5) and Notes as Documents (4.7) are not built yet.
+5. **Chunk-boundary misses:** Phase 3 error analysis showed some retrieval misses occur when an answer spans adjacent chunks (neighbour-chunk expansion is a future follow-up).
+6. **Similarity scores cannot flag unanswerables:** Phase 3 evaluation found vector similarity alone does not reliably separate answerable from unanswerable queries (AUROC ~0.63–0.67); refusal relies on the model `VERDICT:` line and citation-presence invariants.
 
-- **Auth & cookies:** Argon2id password hashing (offloaded to worker threads + dummy hash on unknown email to equalize login timing), 15-minute HS256 JWT (`mv_access`, `Path=/api`), rotating opaque refresh token (`mv_refresh`, `Path=/api/v1/auth`), both `HttpOnly; SameSite=Lax` (`MINDVAULT_COOKIE_SECURE` defaults to `true`, set `false` for local HTTP). State-changing `/api/*` requests require a valid `Origin` header.
-- **Stateless access token window:** Logout revokes the refresh family and clears cookies, but an already-copied access JWT remains valid until its 15-minute `exp` unless the user is deactivated (`is_active = false`), which is rejected immediately.
-- **Rate limiting (single-process):** Login and registration use a bounded-memory in-memory sliding-window limiter (assumes one API process; moves to Redis in Phase 2). `MINDVAULT_TRUSTED_PROXY_CIDRS` defaults to empty so `X-Forwarded-For` is ignored; behind Next.js, all browser traffic shares the proxy IP, so the IP-only login limit (`60/60s`) is much higher than the `(IP, email)` limit (`5/60s`). This means someone can temporarily block logins for a known email until the window expires. Registration returns `409` for existing emails (UX trade-off).
-- **Plain HTTP on non-localhost unsupported:** Cross-tab refresh/logout serialization uses the Web Locks API (`navigator.locks`), which requires a secure context (HTTPS or `localhost`/`127.0.0.1`). Production deployments must use HTTPS with `MINDVAULT_COOKIE_SECURE=true`.
-- **Server caching (`cacheComponents: true`):** All Next.js routes compile as static shells; all authenticated API calls run exclusively in Client Components (`cache: "no-store"`), preventing per-user data caching on the server.
-- **Uploads & orphan files:** Unauthenticated uploads are rejected (`401`) before multipart parsing; oversized payloads are rejected (`413`) before buffering (`BodySizeLimitMiddleware` + `experimental.proxyClientMaxBodySize: "30mb"`). Normal failures clean up temp and final files, but an abrupt process crash (`SIGKILL`/OOM) can leave an orphan blob on disk (reclaimed by a Phase 2 sweep job). Documents remain in `"uploaded"` status until Phase 2 ingestion.
+---
 
-## Licence & Phase 2 PDF Extraction Policy
+## Roadmap (Not Built Yet)
 
-- MindVault AI is licensed under the **Apache License 2.0** ([LICENSE](./LICENSE)).
-- Because **PyMuPDF (`fitz`)** is dual-licensed under AGPL-3.0 or a paid commercial licence, **PyMuPDF will not be added**. In Phase 2, we will benchmark and compare permissively licensed PDF extractors (e.g., `pypdfium2`, `pypdf`, `pdfplumber`/`pdfminer.six`) on representative sample PDFs before selecting one.
+The following milestones and phases are **planned / deferred and not yet implemented**:
 
-## Phase 3: Embeddings & Search
+- **Milestone 4.5 (Deferred):** SSE token streaming (`POST /conversations/{id}/messages/stream`), multi-turn follow-up retrieval without extra LLM calls, and stale `streaming` message cleanup.
+- **Milestone 4.7 (Deferred):** Notes as Documents (`source_type='note'`, CRUD API, Notes UI, and "Save answer as note").
+- **Phases 5–8 (Not Built):** Neo4j knowledge graph (rebuildable projection), LangGraph multi-step agent, Python MCP server, and production hardening / deployment packaging.
 
-- **Baked offline embedding model:** `BAAI/bge-small-en-v1.5` (384-d cosine, ONNX Runtime CPU, pinned revision `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`) is downloaded and SHA-256 verified at Docker image build time (`/app/models/bge-small-en-v1.5`). Weights are never committed to Git and never downloaded at runtime. Verify offline parity anytime with:
-  ```bash
-  docker run --rm --network=none mindvault-api:local python -m app.ingestion.golden_check
-  ```
-- **Ingestion & backfill:** New uploads and reprocesses run an `embedding` stage before the atomic version swap (with resumable continuations under `MINDVAULT_MAX_EMBEDDING_SECONDS` and a hard cap at `MINDVAULT_MAX_EMBEDDING_TOTAL_SECONDS`). For documents ingested before Phase 3, run the idempotent backfill:
-  ```powershell
-  # Dry run (shows missing active-version chunk embeddings without writing)
-  docker compose run --rm --no-deps api python -m app.workers.backfill_embeddings --dry-run
+---
 
-  # Real backfill
-  docker compose run --rm --no-deps api python -m app.workers.backfill_embeddings
-  ```
-- **Search API & UI:**
-  - API: `POST /api/v1/search` (`mode: "vector" | "keyword"`, `top_k: 1..50`, optional `filters: { document_ids, collection_id, page_start, page_end }`), strictly scoped to the authenticated user's active, non-deleted chunks (`chunks.version = documents.active_version`). Query text is never logged.
-  - Web UI: `/search` — Semantic (default) and Keyword ("exact words", PostgreSQL `websearch_to_tsquery` AND semantics) modes, optional collection/document filters, plain-text snippets (no raw scores or answerability claims), and no query text in the URL.
-- **Interactive smoke script (PowerShell):**
-  ```powershell
-  .\backend\scripts\search_smoke.ps1 "attention mechanism" "transformer scaling"
-  ```
-  Prompts for email/password (`SecureString`, never stored or logged), authenticates with the required `Origin` header, and prints top vector & keyword results decoded as UTF-8.
-- **Running search evaluation (without committing private data):**
-  Keep question JSONL files strictly outside the repository (e.g., `C:\mindvault-samples\eval\`) and mount them read-only at runtime. See [How to Add Evaluation Questions](./docs/search-eval-baseline.md#8-how-to-add-evaluation-questions) for the schema and privacy rules.
-  ```powershell
-  docker compose run --rm --no-deps `
-    -v C:\mindvault-samples\eval:/eval:ro `
-    -v "${PWD}\backend\.eval_outputs:/eval-out" `
-    api python -m app.eval.search_eval `
-    --questions /eval/questions.all.jsonl `
-    --repeats 3 `
-    --misses-out /eval-out/misses.jsonl
-  ```
-- **Phase 3 environment variables:**
+## Licence
 
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `MINDVAULT_EMBEDDING_BACKEND` | `onnx` | `onnx` (production) or `fake` (rejected outside `development`/`test`) |
-| `MINDVAULT_EMBEDDING_MODEL_DIR` | `/app/models/bge-small-en-v1.5` | Baked ONNX model + tokenizer directory |
-| `MINDVAULT_EMBEDDING_MODEL_NAME` | `BAAI/bge-small-en-v1.5` | Model identifier stored in `chunk_embeddings.model` |
-| `MINDVAULT_EMBEDDING_BATCH_SIZE` | `8` | Worker embedding batch size (tuned for ~2 GB worker budget) |
-| `MINDVAULT_EMBEDDING_INTRA_OP_THREADS` | `4` | ONNX intra-op threads in Celery worker (`--concurrency=1`) |
-| `MINDVAULT_EMBEDDING_QUERY_PREFIX` | `Represent this sentence for searching relevant passages: ` | Applied to search queries only (never stored passages) |
-| `MINDVAULT_MAX_EMBEDDING_SECONDS` | `300` | Per-task wall-clock budget before resumable continuation |
-| `MINDVAULT_MAX_EMBEDDING_TOTAL_SECONDS` | `7200` | Total cumulative wall-clock budget before `EMBEDDING_TIMEOUT` |
-| `MINDVAULT_MAX_EMBEDDING_CONTINUATIONS` | `30` | Maximum continuations per ingestion job |
-| `MINDVAULT_QUERY_EMBEDDING_THREADS` | `2` | ONNX intra-op threads for API query embeddings |
-| `MINDVAULT_QUERY_EMBEDDING_MAX_CONCURRENCY` | `2` | Semaphore bounding concurrent query embeddings in API |
-| `MINDVAULT_VECTOR_SEARCH_STRATEGY` | `auto` | `auto` (pgvector HNSW) or `exact` (forces exact scan) |
-| `MINDVAULT_HNSW_EF_SEARCH` | `64` | Transaction-local `hnsw.ef_search` |
-| `MINDVAULT_HNSW_MAX_SCAN_TUPLES` | `20000` | Transaction-local `hnsw.max_scan_tuples` |
-| `MINDVAULT_HNSW_ITERATIVE_SCAN` | `relaxed_order` | Transaction-local `hnsw.iterative_scan` (`relaxed_order`/`strict_order`/`off`) |
-
-## Phase 1 Progress
-
-- [x] **1.1 Scaffold:** project layout, typed config, JSON logging with request IDs, `/api/v1/health/live` & `/ready`, Dockerfiles, `docker-compose.yml`, Next.js `/api/*` proxy, `.env.example`
-- [x] **1.2 Schema:** `users`, `refresh_tokens`, `collections`, `documents`, `collection_documents`, `pgvector` extension, `updated_at` triggers, composite owner FKs, `alembic check`
-- [x] **1.3 Auth:** register, login, refresh rotation (user-row lock + family revocation), logout, GET/PATCH `/users/me`, Argon2id, HS256 JWT, `HttpOnly` cookies, Origin check, rate limiting
-- [x] **1.4 Documents & Collections:** upload/list/read/rename/delete/download, `FileStorage` interface, pre-buffering 25 MB limit, content validation, SHA-256 dedup (`409`), cursor pagination, collection CRUD & membership, cross-user `404` isolation
-- [x] **1.5 Minimal UI:** register, login, logout, protected documents & collections pages, cross-tab Web Lock refresh/logout, user-switch guard, Playwright E2E suite
-- [x] **1.6 CI & Docs:** GitHub Actions CI (`backend`, `frontend`, `e2e`), Apache-2.0 licence, updated README, and [Phase 1 Exit Checklist](./docs/phase-1-exit-checklist.md)
+[Apache License 2.0](./LICENSE)
