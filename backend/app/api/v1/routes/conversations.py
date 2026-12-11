@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.adapters.llm import LLMProvider, RateLimitPacer
 from app.adapters.vector_store import PgVectorStore
+from app.agent.graph import BoundedInMemorySaver, answer_in_conversation_agent
+from app.agent.metrics import AgentMetrics
 from app.api.v1.deps import get_current_user, get_current_user_detached
 from app.core.config import Settings
 from app.db.session import get_db_session
@@ -153,18 +155,38 @@ async def post_conversation_message(
     injected_provider: LLMProvider | None = getattr(request.app.state, "llm_provider", None)
     pacer: RateLimitPacer = request.app.state.llm_pacer
 
-    user_msg, assistant_msg = await answer_in_conversation(
-        session_factory,
-        settings=settings,
-        vector_store=vector_store,
-        embed_semaphore=embed_semaphore,
-        provider=injected_provider,
-        pacer=pacer,
-        user=current_user,
-        conversation_id=conversation_id,
-        content=payload.content,
-        filters=payload.filters,
-    )
+    if payload.mode == "agent":
+        checkpointer: BoundedInMemorySaver | None = getattr(
+            request.app.state, "agent_checkpointer", None
+        )
+        metrics: AgentMetrics | None = getattr(request.app.state, "agent_metrics", None)
+        user_msg, assistant_msg = await answer_in_conversation_agent(
+            session_factory,
+            settings=settings,
+            vector_store=vector_store,
+            embed_semaphore=embed_semaphore,
+            provider=injected_provider,
+            pacer=pacer,
+            checkpointer=checkpointer,
+            metrics=metrics,
+            user=current_user,
+            conversation_id=conversation_id,
+            content=payload.content,
+            filters=payload.filters,
+        )
+    else:
+        user_msg, assistant_msg = await answer_in_conversation(
+            session_factory,
+            settings=settings,
+            vector_store=vector_store,
+            embed_semaphore=embed_semaphore,
+            provider=injected_provider,
+            pacer=pacer,
+            user=current_user,
+            conversation_id=conversation_id,
+            content=payload.content,
+            filters=payload.filters,
+        )
     return MessageExchangeResponse(
         user_message=user_msg,
         assistant_message=assistant_msg,
