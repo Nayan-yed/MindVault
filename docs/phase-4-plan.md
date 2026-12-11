@@ -208,7 +208,7 @@ Phase 3.4 showed cosine similarity does not separate in-domain unanswerable ques
 - **Milestone 4.5 (Deferred):** SSE streaming, multi-turn follow-up retrieval, stale `streaming` cleanup.
 - **Milestone 4.7 (Deferred):** Notes as Documents (`source_type='note'`, Notes CRUD + UI).
 - **Phase 5 (Reduced Scope — 5.1 Done, NOT ADOPTED):** Optional neighbour-chunk context expansion (`MINDVAULT_RAG_NEIGHBOUR_CHUNKS=false` default) evaluated offline in a 4-arm comparison (`docs/phase-5-results.md`); not adopted because paired 95% CI vs baseline included zero. Neo4j knowledge graph and reranker are **not built**.
-- **Phase 6 (Not Built):** LangGraph multi-step agent client.
+- **Phase 6 (Reduced Scope — 6.1 Done):** Small LangGraph agent (`app.agent.graph`, `docs/phase-6-results.md`) exposed via `mode="agent"` on `POST /api/v1/conversations/{id}/messages` (`router -> retrieve -> answer -> verify -> <=1 deterministic rewrite retry -> finalize`, max 2 LLM calls, `BoundedInMemorySaver` in-memory checkpointing, privacy-safe counters). LLM tool-calling, external integrations, write actions, durable Postgres checkpointing, and new UI are **not built**.
 - **Phase 7 (Reduced Scope — 7.1 Done):** Read-only MCP server over stdio (`app.mcp.server`, `docs/mcp-server.md`) exposing `list_documents`, `search_documents`, and `ask_documents` with `--user-email` scoping and mandatory `--acknowledge-client-egress`. Write tools and external integrations (GitHub/Notion/web) are **not built**.
 - **Phase 8 (Not Built):** Production deployment packaging.
 

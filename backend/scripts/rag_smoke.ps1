@@ -12,12 +12,15 @@
 
 .EXAMPLE
     .\backend\scripts\rag_smoke.ps1 "What are the main topics in module 3?"
+    .\backend\scripts\rag_smoke.ps1 -Mode agent "What are the main topics in module 3?"
 #>
 
 [CmdletBinding()]
 param(
     [string]$BaseUrl = "http://127.0.0.1:3000",
     [string]$Origin = "http://localhost:3000",
+    [ValidateSet("rag", "agent")]
+    [string]$Mode = "rag",
     [Parameter(Mandatory = $true, Position = 0, ValueFromRemainingArguments = $true)]
     [string[]]$Questions
 )
@@ -142,9 +145,9 @@ Write-Host "Created conversation $($conv.id)." -ForegroundColor DarkGray
 foreach ($q in $Questions) {
     Write-Host ""
     Write-Host ("=" * 80) -ForegroundColor Cyan
-    Write-Host "Question: $q" -ForegroundColor Cyan
+    Write-Host "Question ($Mode): $q" -ForegroundColor Cyan
 
-    $msgBody = @{ content = $q } | ConvertTo-Json -Compress
+    $msgBody = @{ content = $q; mode = $Mode } | ConvertTo-Json -Compress
     try {
         $exchange = Invoke-Utf8JsonRequest `
             -Method "Post" `

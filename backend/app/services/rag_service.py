@@ -108,6 +108,7 @@ class RetrievedPassage:
     page_end: int | None
     token_count: int
     content: str
+    score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -436,12 +437,14 @@ async def retrieve_passages(
 
         ordered_hits: list[ChunkSlice] = []
         title_by_chunk_id: dict[uuid.UUID, str] = {}
+        score_by_chunk_id: dict[uuid.UUID, float] = {}
         for item in search_resp.items:
             sl = by_chunk_id.get(item.chunk_id)
             if sl is None:
                 continue
             ordered_hits.append(sl)
             title_by_chunk_id[sl.id] = item.document_title
+            score_by_chunk_id[sl.id] = float(item.score)
 
         neighbour_map: dict[ChunkKey, ChunkSlice] = {}
         if use_neighbours and ordered_hits:
@@ -474,6 +477,7 @@ async def retrieve_passages(
                 page_end=span.page_end,
                 token_count=span.token_count,
                 content=span.merged_content,
+                score=score_by_chunk_id.get(span.hit.id),
             )
         )
     return passages

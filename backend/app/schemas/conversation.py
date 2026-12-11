@@ -14,6 +14,7 @@ MessageRole = Literal["user", "assistant"]
 MessageStatus = Literal["complete", "failed", "truncated", "refused", "streaming"]
 MessageVerdict = Literal["answerable", "unanswerable", "malformed"]
 CitationSourceStatus = Literal["active", "updated", "removed"]
+AnswerMode = Literal["rag", "agent"]
 MAX_USER_QUESTION_CHARS = 2_000
 
 
@@ -105,6 +106,7 @@ class MessageCreateRequest(BaseModel):
 
     content: str = Field(min_length=1, max_length=MAX_USER_QUESTION_CHARS)
     filters: SearchFilters | None = None
+    mode: AnswerMode = "rag"
 
     @field_validator("content")
     @classmethod
